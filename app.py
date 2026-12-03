@@ -5336,20 +5336,87 @@ if PAGE == "van_hanh":
                 g["r"] = np.where(g["w"] > 0, g["_p"] / g["w"], np.nan)
                 return g
 
-            g_ca = ca_daily(s_ca)            # bảng: đúng khoảng đã chọn
+            g_ca = ca_daily(s_ca)            # ô số liệu: đúng khoảng đã chọn
             g_ca_chart = ca_daily(cs(M_CA))  # biểu đồ: ít nhất 7 ngày
+            pa_ca, pb_ca = cung_ky(a_vh, b_vh)
+            g_ca_ck = ca_daily(sl(scope(M_CA, bc_vh), pa_ca, pb_ca))   # cùng kỳ tháng trước, cùng bộ lọc
+            ky_ck_ca = f"{pa_ca:%d/%m}–{pb_ca:%d/%m}"
             if not g_ca.empty:
+                palette = [PRIMARY, "#7B61C9", "#2A9D8F", "#00B4D8"]
 
-                rows_ca = []
-                for ca in sorted(g_ca["Chiều"].unique()):
-                    sub_ca = g_ca[g_ca["Chiều"] == ca]
-                    rows_ca.append([esc(ca), f"{fmt_int(sub_ca['w'].sum())} đơn",
-                                    f"{wavg(sub_ca['r'], sub_ca['w']):,.2f}%"])
-                st.markdown(html_table(["Ca / loại hàng", "Sản lượng", "%GTC bình quân"], rows_ca),
-                            unsafe_allow_html=True)
+                def tong_ca(g, ca=None):
+                    """(sản lượng, %GTC bình quân gia quyền) của một ca, hoặc mọi ca đã chọn khi ca=None."""
+                    if g.empty:
+                        return 0.0, np.nan
+                    x = g if ca is None else g[g["Chiều"] == ca]
+                    w = float(x["w"].sum())
+                    return w, (wavg(x["r"], x["w"]) if w else np.nan)
+
+                # Ô số liệu: %GTC từng ca so với KPI công ty (viền xanh/đỏ) và cùng kỳ tháng trước (▲▼)
+                ca_list_ky = sorted(g_ca["Chiều"].unique())
+                muc = [("Tất cả ca đã chọn", None)] + [(c, c) for c in ca_list_ky]
+                so_cot = min(len(muc), 5)
+                for i0 in range(0, len(muc), so_cot):
+                    cot = st.columns(so_cot)
+                    for col, (ten, ca) in zip(cot, muc[i0:i0 + so_cot]):
+                        w, r = tong_ca(g_ca, ca)
+                        w_ck, r_ck = tong_ca(g_ca_ck, ca)
+                        if pd.notna(r_ck) and w_ck:
+                            delta = r - r_ck
+                            sub = f"so với cùng kỳ {ky_ck_ca} ({kpi_txt(round(r_ck, 2))}%)"
+                        else:
+                            delta, sub = None, f"chưa có số cùng kỳ {ky_ck_ca}"
+                        ky_txt = fmt_ky(a_vh, b_vh) + f" · {fmt_int(w)} đơn"
+                        if w_ck:
+                            ky_txt += f" ({(w - w_ck) / w_ck * 100:+.1f}% SL)"
+                        with col:
+                            st.markdown(metric_card(f"%GTC · {ten}", f"{r:,.2f}%", delta, "%", True,
+                                                    delta is not None, sub=sub, ky=ky_txt,
+                                                    target=t_gtc_vh, actual=r), unsafe_allow_html=True)
+
+                # So sánh từng ca: kỳ này / cùng kỳ / KPI công ty
+                cE, cF = st.columns(2)
+                with cE:
+                    fig_ss = go.Figure()
+                    nay = [tong_ca(g_ca, c)[1] for c in ca_list_ky]
+                    truoc = [tong_ca(g_ca_ck, c)[1] for c in ca_list_ky]
+                    fig_ss.add_trace(go.Bar(x=ca_list_ky, y=nay, name=f"Kỳ này {fmt_ky(a_vh, b_vh)}",
+                                            marker_color=PRIMARY, text=[pct_label(v) if pd.notna(v) else ""
+                                                                        for v in nay],
+                                            textposition="inside", insidetextanchor="end",
+                                            textfont=dict(color="#FFFFFF", **LABEL_FONT)))
+                    fig_ss.add_trace(go.Bar(x=ca_list_ky, y=truoc, name=f"Cùng kỳ {ky_ck_ca}",
+                                            marker_color="#9DB8D9", text=[pct_label(v) if pd.notna(v) else ""
+                                                                          for v in truoc],
+                                            textposition="inside", insidetextanchor="end",
+                                            textfont=dict(color="#1F2A44", **LABEL_FONT)))
+                    if t_gtc_vh:
+                        fig_ss.add_hline(y=t_gtc_vh, line_color=DANGER, line_dash="dash",
+                                         annotation_text=f"KPI {kpi_txt(t_gtc_vh)}%",
+                                         annotation_position="top right", annotation_bgcolor="#FFFFFF",
+                                         annotation_font=dict(color=DANGER, size=11))
+                    vals = [v for v in nay + truoc if pd.notna(v)] + ([t_gtc_vh] if t_gtc_vh else [])
+                    fig_ss.update_layout(barmode="group", height=430, title="%GTC theo ca: kỳ này · cùng kỳ · KPI",
+                                         legend=dict(orientation="h", y=-0.15))
+                    fig_ss.update_yaxes(ticksuffix="%", range=[max(0, min(vals) - 15) if vals else 0,
+                                                               min(105, max(vals) + 8) if vals else 100])
+                    plot_chart(fig_ss, width="stretch")
+                with cF:
+                    fig_sl = go.Figure()
+                    sl_nay = [tong_ca(g_ca, c)[0] for c in ca_list_ky]
+                    sl_truoc = [tong_ca(g_ca_ck, c)[0] for c in ca_list_ky]
+                    fig_sl.add_trace(go.Bar(x=ca_list_ky, y=sl_nay, name=f"Kỳ này {fmt_ky(a_vh, b_vh)}",
+                                            marker_color=PRIMARY, text=[num_label(v) for v in sl_nay],
+                                            textposition="outside", cliponaxis=False))
+                    fig_sl.add_trace(go.Bar(x=ca_list_ky, y=sl_truoc, name=f"Cùng kỳ {ky_ck_ca}",
+                                            marker_color="#9DB8D9", text=[num_label(v) if v else ""
+                                                                          for v in sl_truoc],
+                                            textposition="outside", cliponaxis=False))
+                    fig_sl.update_layout(barmode="group", height=430, title="Sản lượng theo ca: kỳ này · cùng kỳ",
+                                         legend=dict(orientation="h", y=-0.15))
+                    plot_chart(fig_sl, width="stretch")
 
                 cC, cD = st.columns(2)
-                palette = [PRIMARY, "#7B61C9", "#2A9D8F", "#00B4D8"]
                 with cC:
                     fig_ca1 = go.Figure()
                     for i, ca in enumerate(sorted(g_ca_chart["Chiều"].unique())):
@@ -5360,7 +5427,7 @@ if PAGE == "van_hanh":
                                                  hoverinfo="x+y+name", text=point_labels(sub_ca["w"], num_label),
                                                  textposition="inside", insidetextanchor="middle",
                                                  textfont=dict(color="#FFFFFF", **LABEL_FONT)))
-                    fig_ca1.update_layout(barmode="stack", title="Sản lượng theo ca", height=430)
+                    fig_ca1.update_layout(barmode="stack", title="Sản lượng theo ca từng ngày", height=430)
                     fig_ca1.update_xaxes(tickformat="%d/%m")
                     plot_chart(fig_ca1, width="stretch")
                 with cD:
@@ -5377,7 +5444,11 @@ if PAGE == "van_hanh":
                                                      textposition=pos_ca[i][0], cliponaxis=False,
                                                      textfont=dict(color=palette[i % len(palette)],
                                                                    **LABEL_FONT)))
-                    fig_ca2.update_layout(title="%GTC theo ca", height=430)
+                    if t_gtc_vh:
+                        fig_ca2.add_hline(y=t_gtc_vh, line_color=DANGER, line_dash="dash",
+                                          annotation_text=f"KPI {kpi_txt(t_gtc_vh)}%",
+                                          annotation_position="bottom right")
+                    fig_ca2.update_layout(title="%GTC theo ca từng ngày", height=430)
                     fig_ca2.update_yaxes(ticksuffix="%")
                     fig_ca2.update_xaxes(tickformat="%d/%m")
                     plot_chart(fig_ca2, width="stretch")
@@ -7962,9 +8033,9 @@ def event_page() -> None:
     so = st.column_config.NumberColumn(format="localized")
     pct = st.column_config.NumberColumn(format="%.1f%%")
 
-    tabs_ev = ['Theo dõi từng ngày', 'Cảnh báo tuyến', '%GTC nhân viên', 'Định mức nhân sự',
-               'Đơn nhập (Capacity)', 'Nhận định AI']
-    T_NGAY, T_TUYEN, T_NV, T_DINH, T_CAP, T_AI = range(6)
+    # Tab đầu: Capacity (đơn nhập thực tế + dự báo) và nhân sự cần theo từng ngày; bỏ tab Đơn nhập riêng.
+    tabs_ev = ['Capacity - Nhân sự Cần', 'Cảnh báo tuyến', '%GTC nhân viên', 'Định mức nhân sự', 'Nhận định AI']
+    T_NGAY, T_TUYEN, T_NV, T_DINH, T_AI = range(5)
     t = st.tabs(tabs_ev, key="tabs_ev", default=goto_tab("van_hanh_event", tabs_ev))
 
     # ── Định mức nhân sự (khối 1 tab Vận hành hằng ngày, 7 ngày gần nhất) ──────
@@ -8004,13 +8075,6 @@ def event_page() -> None:
                 fig.update_yaxes(title_text="Nhân viên",
                                  range=[0, float(max(dm[c_giao].max(), dm[c_can].max())) * 1.3 or 1])
                 plot_chart(fig, ky="7 ngày gần nhất", width="stretch")
-            hien = dm.copy()
-            if c_du:
-                hien[c_du] = hien[c_du].map(lambda v: "" if pd.isna(v) else (f"Thừa {fmt_int(v)}" if v > 0 else
-                                                       ("Đủ" if v == 0 else f"Thiếu {fmt_int(-v)}")))
-                hien = hien.rename(columns={c_du: "Tình trạng"})
-            st.dataframe(hien, hide_index=True, width="stretch",
-                         column_config={c: so for c in hien.columns if c not in ("Bưu Cục", "Tình trạng")})
             st.caption("Định mức hàng về/NV nhập tay trên sheet (ô chữ xanh); dashboard dùng đúng định mức này "
                        "để tính NV cần ở tab Theo dõi từng ngày và ngưỡng tải ở tab Cảnh báo tuyến.")
         if p:
@@ -8018,64 +8082,71 @@ def event_page() -> None:
                 st.markdown("\n".join(f"- **{esc(k)}:** {esc(v)}" for k, v in p.items() if v))
 
     # ── Đơn nhập từng ngày (Capacity nhập BC) ────────────────────────────
-    with t[T_CAP]:
+    with t[T_NGAY]:
         cap = theo_bc(ev.get("capacity"))
-        section("Đơn nhập bưu cục theo ngày — thực tế và dự báo")
+        section(f"Capacity — đơn nhập bưu cục theo ngày, thực tế và dự báo · từ {a_ev:%d/%m/%Y}")
         if cap is None or cap.empty:
             note("Chưa đọc được tab Capacity nhập BC.")
         else:
-            thuc, du_bao = cap[cap["Loại"] == "Thực"], cap[cap["Loại"] != "Thực"]
+            cap = cap.copy()
+            cap["_lay"] = pd.to_datetime(cap["Ngày lấy"], format="%d/%m/%Y", errors="coerce")
+            thuc_all = cap[cap["Loại"] == "Thực"]
+            fc = cap[cap["Loại"] != "Thực"]
+            # Chỉ dùng DỰ BÁO CỦA LẦN LẤY MỚI NHẤT và chỉ những ngày sau ngày thực cuối; dự báo các lần lấy cũ
+            # (vd. 13–15/11 lấy ngày 13/11) đã quá hạn: không vẽ chung đường, không đưa vào ô số.
+            ngay_thuc_cuoi = thuc_all["Ngày"].max() if not thuc_all.empty else pd.NaT
+            lay_moi = fc["_lay"].max() if not fc.empty else pd.NaT
+            du_bao = fc[(fc["_lay"] == lay_moi) & ((fc["Ngày"] > ngay_thuc_cuoi) if pd.notna(ngay_thuc_cuoi) else True)]
+            cu = fc[~fc.index.isin(du_bao.index)]
+            thieu_thuc = sorted(set(cu["Ngày"]) - set(thuc_all["Ngày"]))
+            # Theo khoảng ngày theo dõi: thực tế trong [từ ngày, đến ngày]; dự báo luôn hiện (ngày tương lai).
+            thuc = thuc_all[(thuc_all["Ngày"] >= a_ev) & (thuc_all["Ngày"] <= b_ev)]
             g_thuc = thuc.groupby("Ngày")["Đơn nhập"].sum()
             g_db = du_bao.groupby("Ngày")["Đơn nhập"].sum()
-            k1, k2, k3, k4 = st.columns(4)
-            for col, (tt, v, sub, acc) in zip((k1, k2, k3, k4), (
-                    ("Đơn nhập TB/ngày (thực)", fmt_int(g_thuc.mean()) if len(g_thuc) else "—",
-                     f"{len(g_thuc)} ngày thực tế", False),
-                    ("Ngày nhập cao nhất (thực)", fmt_int(g_thuc.max()) if len(g_thuc) else "—",
-                     f"{g_thuc.idxmax():%d/%m}" if len(g_thuc) else "", False),
-                    # "Gấp" tính như tab Tính nhân sự: dự báo ngày cao nhất ÷ đơn nhập TB thực tế.
-                    ("Dự báo cao nhất", fmt_int(g_db.max()) if len(g_db) else "—",
-                     (f"{g_db.idxmax():%d/%m} · gấp {g_db.max() / g_thuc.mean():.2f} lần TB thực tế"
-                      if len(g_db) and len(g_thuc) and g_thuc.mean() else ""), True),
-                    ("Dự báo TB/ngày", fmt_int(g_db.mean()) if len(g_db) else "—",
-                     f"{len(g_db)} ngày dự báo", False))):
-                with col:
-                    # Ô thực tế: xu hướng 7 ngày thực gần nhất; ô dự báo: 7 ngày dự báo cuối (sát ngày đỉnh).
-                    sp = spark_by_day(g_thuc if "thực" in tt else g_db)
-                    st.markdown(metric_card(tt, v, None, "đơn", sub=sub, accent=acc, spark=sp),
-                                unsafe_allow_html=True)
             fig = go.Figure()
+            ngay_du = (pd.date_range(thuc["Ngày"].min(), thuc["Ngày"].max(), freq="D")
+                       if not thuc.empty else pd.DatetimeIndex([]))
             for (bc, g), mau in zip(cap.groupby("Bưu Cục"), (PRIMARY, COL_GAN, SUCCESS, "#00B4D8", MUTED)):
-                g = g.sort_values("Ngày")
-                gt, gd = g[g["Loại"] == "Thực"], g[g["Loại"] != "Thực"]
-                fig.add_trace(go.Scatter(x=gt["Ngày"], y=gt["Đơn nhập"], name=f"{bc} (thực)",
+                gt = (thuc[thuc["Bưu Cục"] == bc].groupby("Ngày")["Đơn nhập"].sum()
+                      .reindex(ngay_du))                  # ngày thiếu số thực -> NaN: đường đứt, không nối chéo
+                gd = du_bao[du_bao["Bưu Cục"] == bc].groupby("Ngày")["Đơn nhập"].sum()
+                fig.add_trace(go.Scatter(x=gt.index, y=gt.values, name=f"{bc} (thực)", connectgaps=False,
                                          mode="lines+markers+text", legendgroup=bc, line=dict(color=mau),
-                                         text=key_labels(gt["Đơn nhập"], fmt_int), textposition="top center",
-                                         textfont=dict(color=mau, **LABEL_FONT), cliponaxis=False))
-                # Nối điểm thực cuối với dự báo để đường liền mạch, phần dự báo vẽ nét đứt.
-                gd2 = pd.concat([gt.tail(1), gd]) if not gt.empty else gd
-                fig.add_trace(go.Scatter(x=gd2["Ngày"], y=gd2["Đơn nhập"], name=f"{bc} (dự báo)",
-                                         mode="lines+markers+text", legendgroup=bc,
-                                         line=dict(dash="dash", color=mau),
-                                         # điểm nối (ngày thực cuối) đã có nhãn ở đường thực, không ghi lặp
-                                         text=[""] * (len(gd2) - len(gd)) + key_labels(gd["Đơn nhập"], fmt_int),
-                                         textposition="top center", textfont=dict(color=mau, **LABEL_FONT),
-                                         cliponaxis=False))
+                                         text=key_labels(gt.values, fmt_int), textposition="top center",
+                                         textfont=dict(color=mau, **LABEL_FONT), cliponaxis=False,
+                                         hovertemplate="%{x|%d/%m}<br>" + bc + " thực %{y:,.0f} đơn<extra></extra>"))
+                if not gd.empty:
+                    # nối từ điểm thực cuối (nếu sát ngày dự báo đầu) để đường liền, phần dự báo nét đứt
+                    noi = gt.dropna()
+                    noi = noi.tail(1) if len(noi) and (gd.index.min() - noi.index.max()).days <= 1 else noi.iloc[0:0]
+                    gd2 = pd.concat([noi, gd])
+                    fig.add_trace(go.Scatter(x=gd2.index, y=gd2.values, name=f"{bc} (dự báo)",
+                                             mode="lines+markers+text", legendgroup=bc,
+                                             line=dict(dash="dash", color=mau),
+                                             text=[""] * len(noi) + key_labels(gd.values, fmt_int),
+                                             textposition="top center", textfont=dict(color=mau, **LABEL_FONT),
+                                             cliponaxis=False,
+                                             hovertemplate="%{x|%d/%m}<br>" + bc + " dự báo %{y:,.0f} đơn<extra></extra>"))
             if len(g_db):
-                fig.add_vline(x=g_db.index.min(), line_color=MUTED, line_dash="dot")
-            fig.update_layout(height=400, title="Đơn nhập từng ngày (nét đứt: dự báo)")
+                fig.add_vline(x=g_db.index.min() - pd.Timedelta(hours=12), line_color=MUTED, line_dash="dot")
+                fig.add_annotation(x=g_db.index.min(), y=1, yref="paper", xanchor="left", showarrow=False,
+                                   text=f"Dự báo (lấy {lay_moi:%d/%m})", font=dict(size=11, color=MUTED))
+            dinh_db = (f" · dự báo cao nhất {fmt_int(g_db.max())} đơn ngày {g_db.idxmax():%d/%m}, gấp "
+                       f"{g_db.max() / g_thuc.mean():.2f} lần TB thực tế" if len(g_db) and len(g_thuc) and g_thuc.mean()
+                       else "")
+            fig.update_layout(height=420, title="Đơn nhập từng ngày (nét liền: thực tế · nét đứt: dự báo mới nhất)"
+                              + dinh_db,
+                              legend=dict(orientation="h", y=-0.25), margin=dict(l=70, b=110))
             fig.update_xaxes(tickformat="%d/%m")
             fig.update_yaxes(title_text="Đơn nhập")
             plot_chart(fig, width="stretch")
-            hien = cap.pivot_table(index=["Ngày", "Loại"], columns="Bưu Cục", values="Đơn nhập",
-                                   aggfunc="sum").reset_index().sort_values("Ngày")
-            hien["Ngày"] = hien["Ngày"].dt.strftime("%d/%m/%Y")
-            st.dataframe(hien, hide_index=True, width="stretch",
-                         column_config={c: so for c in hien.columns if c not in ("Ngày", "Loại")})
+            if thieu_thuc:
+                st.caption("Sheet chưa có số thực tế ngày " + ", ".join(f"{x:%d/%m}" for x in thieu_thuc)
+                           + " (chỉ có dự báo cũ) nên đường thực tế bị ngắt ở các ngày này.")
 
     # ── Theo dõi từng ngày (mọi ngày, tính từ sheet gốc) ──────────────────
     with t[T_NGAY]:
-        section(f"Theo dõi từng ngày · {ky_ev}")
+        section(f"Nhân sự cần theo hàng về từng ngày · {ky_ev}")
         if ngay_df.empty:
             note("Chưa có số liệu trong khoảng ngày đã chọn.")
         else:
@@ -8122,11 +8193,6 @@ def event_page() -> None:
             fig2.update_yaxes(title_text="Nhân viên",
                               range=[0, float(np.nanmax(g2[["NV đi giao", "NV cần"]].to_numpy(dtype=float))) * 1.25 or 1])
             plot_chart(fig2, width="stretch")
-            hien = ngay_df.sort_values(["Ngày", "Bưu Cục"], ascending=[False, True])
-            st.dataframe(hien, hide_index=True, width="stretch", column_config={
-                "Ngày": st.column_config.DateColumn(format="DD/MM/YYYY"), "%GTC": pct,
-                "Đơn gán/NV": st.column_config.NumberColumn(format="%.1f"),
-                **{k: so for k in ("Hàng về (Volume)", "Chưa gán", "Đơn gán", "GTC", "NV đi giao", "NV cần")}})
             st.caption("Hàng về: Volume sheet GTC tổng · Đơn gán, GTC, NV đi giao: sheet Năng suất nhân viên · "
                        "NV cần = hàng về ÷ hàng về mỗi NV (năng suất thực tế), làm tròn lên.")
 
@@ -8156,26 +8222,60 @@ def event_page() -> None:
                     st.markdown(metric_card(ten, f"{n}", None, sub=f"trên {len(tu)} tuyến"),
                                 unsafe_allow_html=True)
             c_tai = "Tải so với ngày thường"
-            g = tu[tu[c_tai].notna()].sort_values(c_tai)
+            # Sắp xếp nhân viên trên biểu đồ theo tiêu chí chọn (mặc định: tải cao nhất lên đầu)
+            s1, s2 = st.columns([1.6, 1])
+            with s1:
+                sx = st.radio("Sắp xếp theo", ["Tải so với ngày thường", "%GTC", "Đơn gán", "Tên nhân viên"],
+                              horizontal=True, key="ev_tuyen_sx")
+            with s2:
+                chieu = st.radio("Thứ tự", ["Cao → thấp", "Thấp → cao"], horizontal=True, key="ev_tuyen_chieu",
+                                 help="Với Tên nhân viên: Cao → thấp là Z → A")
+            cot_sx = {"Tải so với ngày thường": c_tai, "%GTC": "%GTC", "Đơn gán": "Đơn gán",
+                      "Tên nhân viên": "Nhân viên (tuyến)"}[sx]
+            # Plotly vẽ dòng ĐẦU danh sách ở DƯỚI: "Cao → thấp" thì xếp tăng dần để dòng cao nhất nằm trên cùng.
+            g = tu.sort_values(cot_sx, ascending=(chieu == "Cao → thấp"), na_position="first",
+                               key=(lambda c: c.astype(str).str.split(" · ").str[-1].str.strip()
+                                    .map(ten_co_dau))
+                               if cot_sx == "Nhân viên (tuyến)" else None)
             if not g.empty:
                 mau = [DANGER if ("Quá tải" in x or "GTC thấp" in x) else ACCENT if "Tải" in x
                        else SUCCESS if "dư tải" in x else PRIMARY for x in g["Cảnh báo"].astype(str)]
-                fig = go.Figure(go.Bar(
-                    x=g[c_tai], y=g["Nhân viên (tuyến)"].map(esc), orientation="h", marker_color=mau,
-                    text=[f"{v:.0f}% · {x}" for v, x in zip(g[c_tai], g["Cảnh báo"].astype(str))],
-                    textposition="outside", cliponaxis=False,
-                    hovertemplate="%{y}<br>Tải %{x:.0f}% so với ngày thường<extra></extra>"))
-                fig.add_vline(x=100, line_color=MUTED, line_dash="dot")
-                fig.update_layout(height=max(360, 26 * len(g) + 120), showlegend=False,
-                                  title="Tải đơn gán so với ngày thường", margin=dict(l=10, r=200, t=60, b=40))
-                fig.update_xaxes(title_text="% so với ngày thường")
+                ten_y = g["Nhân viên (tuyến)"].map(esc)
+                fig = make_subplots(rows=1, cols=2, shared_yaxes=True, column_widths=[0.62, 0.38],
+                                    horizontal_spacing=0.03,
+                                    subplot_titles=["Tải gán (% ngày thường)", "%GTC"])
+                tai = g[c_tai]
+                fig.add_trace(go.Bar(
+                    x=tai.fillna(0), y=ten_y, orientation="h", marker_color=mau,
+                    text=[(f"{v:.0f}%" if pd.notna(v) else "chưa có ngày thường") for v in tai],
+                    textposition="outside", cliponaxis=False, textfont=dict(size=11),
+                    customdata=np.stack([g["Đơn gán"], g["Đơn gán ngày thường"],
+                                         g["Cảnh báo"].fillna("").astype(str)], axis=-1),
+                    hovertemplate="%{y}<br><b>%{customdata[2]}</b><br>Tải %{x:.0f}% so với ngày thường<br>"
+                                  "Gán %{customdata[0]:,.0f} · ngày thường %{customdata[1]:,.0f}<extra></extra>"),
+                    row=1, col=1)
+                fig.add_trace(go.Bar(
+                    x=g["%GTC"], y=ten_y, orientation="h",
+                    marker_color=[MUTED if pd.isna(v) else DANGER if v < gtc_min else ACCENT if v < 80 else SUCCESS
+                                  for v in g["%GTC"]],
+                    text=["" if pd.isna(v) else f"{v:.1f}%" for v in g["%GTC"]], textposition="outside", cliponaxis=False,
+                    textfont=dict(size=11),
+                    customdata=np.stack([g["Đơn gán"], g["GTC"]], axis=-1),
+                    hovertemplate="%{y}<br>%GTC %{x:.1f}%<br>Gán %{customdata[0]:,.0f} · GTC %{customdata[1]:,.0f}"
+                                  "<extra></extra>"), row=1, col=2)
+                fig.add_vline(x=100, line_color=MUTED, line_dash="dot", row=1, col=1)
+                fig.add_vline(x=gtc_min, line_color=DANGER, line_dash="dot", row=1, col=2)
+                fig.update_xaxes(range=[0, float(np.nanmax(tai.to_numpy(dtype=float))) * 1.3 if tai.notna().any() else 200],
+                                 row=1, col=1)
+                fig.update_xaxes(range=[0, 125], row=1, col=2)
+                fig.update_layout(height=max(380, 26 * len(g) + 140), showlegend=False,
+                                  margin=dict(l=10, r=30, t=80, b=40), bargap=0.3)
+                fig.update_annotations(font=dict(size=12, color=TEXT))
                 fig.update_yaxes(automargin=True, tickfont=dict(size=11))
                 plot_chart(fig, ky=f"Ngày {pd.Timestamp(n_xem):%d/%m/%Y}", width="stretch")
-            st.dataframe(tu, hide_index=True, width="stretch", column_config={
-                "%GTC": pct, "Tải so với ngày thường": pct, "Leadtime": st.column_config.NumberColumn(format="%.2f"),
-                "Ngưỡng tải bưu cục": st.column_config.NumberColumn(format="%.0f"),
-                "Ngưỡng tải nhân viên": st.column_config.NumberColumn(format="%.0f"),
-                **{k: so for k in ("Đơn gán", "GTC", "Chuyến", "Đơn gán ngày thường")}})
+                st.caption("Màu cột tải: đỏ = Quá tải / GTC thấp · cam = Tải tăng mạnh / Tải cao, vẫn giao tốt · "
+                           "xanh lá = Còn dư tải · xanh dương = Ổn. Chạm vào cột để xem cảnh báo, đơn gán và "
+                           f"ngày thường. Cột %GTC: đỏ dưới {kpi_txt(gtc_min)}%, cam dưới 80%, xanh lá từ 80%.")
             tp = ev_tuyen_params(ev)
             if tp["nguong_ngay"]:
                 st.caption(f"Ngày thường: đơn gán TB/ngày của từng nhân viên trong {tp['so']} ngày liền trước ngày xem. "
@@ -8218,12 +8318,7 @@ def event_page() -> None:
                               margin=dict(l=10, r=70, t=60, b=40))
             fig.update_xaxes(range=[0, 105], title_text="%GTC")
             fig.update_yaxes(automargin=True, tickfont=dict(size=11))
-            cA, cB = st.columns([1.3, 1])
-            with cA:
-                plot_chart(fig, ky=fmt_ky(a_nv, b_nv), width="stretch")
-            with cB:
-                st.dataframe(nv, hide_index=True, width="stretch",
-                             column_config={"Đơn gán": so, "GTC": so, "%GTC": pct, "Ngày làm": so})
+            plot_chart(fig, ky=fmt_ky(a_nv, b_nv), width="stretch")
 
     # ── Nhận định AI ──────────────────────────────────────────────────────
     with t[T_AI]:
