@@ -8020,58 +8020,88 @@ def event_page() -> None:
     # ── Đơn nhập từng ngày (Capacity nhập BC) ────────────────────────────
     with t[T_CAP]:
         cap = theo_bc(ev.get("capacity"))
-        section("Đơn nhập bưu cục theo ngày — thực tế và dự báo")
+        section(f"Đơn nhập bưu cục theo ngày — thực tế và dự báo · từ {a_ev:%d/%m/%Y}")
         if cap is None or cap.empty:
             note("Chưa đọc được tab Capacity nhập BC.")
         else:
-            thuc, du_bao = cap[cap["Loại"] == "Thực"], cap[cap["Loại"] != "Thực"]
+            cap = cap.copy()
+            cap["_lay"] = pd.to_datetime(cap["Ngày lấy"], format="%d/%m/%Y", errors="coerce")
+            thuc_all = cap[cap["Loại"] == "Thực"]
+            fc = cap[cap["Loại"] != "Thực"]
+            # Chỉ dùng DỰ BÁO CỦA LẦN LẤY MỚI NHẤT và chỉ những ngày sau ngày thực cuối; dự báo các lần lấy cũ
+            # (vd. 13–15/11 lấy ngày 13/11) đã quá hạn: không vẽ chung đường, không đưa vào ô số.
+            ngay_thuc_cuoi = thuc_all["Ngày"].max() if not thuc_all.empty else pd.NaT
+            lay_moi = fc["_lay"].max() if not fc.empty else pd.NaT
+            du_bao = fc[(fc["_lay"] == lay_moi) & ((fc["Ngày"] > ngay_thuc_cuoi) if pd.notna(ngay_thuc_cuoi) else True)]
+            cu = fc[~fc.index.isin(du_bao.index)]
+            thieu_thuc = sorted(set(cu["Ngày"]) - set(thuc_all["Ngày"]))
+            # Theo khoảng ngày theo dõi: thực tế trong [từ ngày, đến ngày]; dự báo luôn hiện (ngày tương lai).
+            thuc = thuc_all[(thuc_all["Ngày"] >= a_ev) & (thuc_all["Ngày"] <= b_ev)]
             g_thuc = thuc.groupby("Ngày")["Đơn nhập"].sum()
             g_db = du_bao.groupby("Ngày")["Đơn nhập"].sum()
             k1, k2, k3, k4 = st.columns(4)
-            for col, (tt, v, sub, acc) in zip((k1, k2, k3, k4), (
+            ky_thuc = fmt_ky(g_thuc.index.min(), g_thuc.index.max()) if len(g_thuc) else ""
+            ky_db = (f"{fmt_ky(g_db.index.min(), g_db.index.max())} · lấy {lay_moi:%d/%m}" if len(g_db) else "")
+            for col, (tt, v, sub, acc, ky_o, sp) in zip((k1, k2, k3, k4), (
                     ("Đơn nhập TB/ngày (thực)", fmt_int(g_thuc.mean()) if len(g_thuc) else "—",
-                     f"{len(g_thuc)} ngày thực tế", False),
+                     f"{len(g_thuc)} ngày thực tế", False, ky_thuc, spark_by_day(g_thuc)),
                     ("Ngày nhập cao nhất (thực)", fmt_int(g_thuc.max()) if len(g_thuc) else "—",
-                     f"{g_thuc.idxmax():%d/%m}" if len(g_thuc) else "", False),
-                    # "Gấp" tính như tab Tính nhân sự: dự báo ngày cao nhất ÷ đơn nhập TB thực tế.
+                     f"ngày {g_thuc.idxmax():%d/%m}" if len(g_thuc) else "", False, ky_thuc, spark_by_day(g_thuc)),
+                    # "Gấp" = dự báo ngày cao nhất ÷ đơn nhập TB thực tế trong khoảng đang xem.
                     ("Dự báo cao nhất", fmt_int(g_db.max()) if len(g_db) else "—",
-                     (f"{g_db.idxmax():%d/%m} · gấp {g_db.max() / g_thuc.mean():.2f} lần TB thực tế"
-                      if len(g_db) and len(g_thuc) and g_thuc.mean() else ""), True),
+                     (f"ngày {g_db.idxmax():%d/%m} · gấp {g_db.max() / g_thuc.mean():.2f} lần TB thực tế"
+                      if len(g_db) and len(g_thuc) and g_thuc.mean() else
+                      ("chưa có dự báo mới" if not len(g_db) else "")), True, ky_db, spark_by_day(g_db)),
                     ("Dự báo TB/ngày", fmt_int(g_db.mean()) if len(g_db) else "—",
-                     f"{len(g_db)} ngày dự báo", False))):
+                     f"{len(g_db)} ngày dự báo", False, ky_db, spark_by_day(g_db)))):
                 with col:
-                    # Ô thực tế: xu hướng 7 ngày thực gần nhất; ô dự báo: 7 ngày dự báo cuối (sát ngày đỉnh).
-                    sp = spark_by_day(g_thuc if "thực" in tt else g_db)
-                    st.markdown(metric_card(tt, v, None, "đơn", sub=sub, accent=acc, spark=sp),
+                    st.markdown(metric_card(tt, v, None, "đơn", sub=sub, accent=acc, ky=ky_o, spark=sp),
                                 unsafe_allow_html=True)
             fig = go.Figure()
+            ngay_du = (pd.date_range(thuc["Ngày"].min(), thuc["Ngày"].max(), freq="D")
+                       if not thuc.empty else pd.DatetimeIndex([]))
             for (bc, g), mau in zip(cap.groupby("Bưu Cục"), (PRIMARY, COL_GAN, SUCCESS, "#00B4D8", MUTED)):
-                g = g.sort_values("Ngày")
-                gt, gd = g[g["Loại"] == "Thực"], g[g["Loại"] != "Thực"]
-                fig.add_trace(go.Scatter(x=gt["Ngày"], y=gt["Đơn nhập"], name=f"{bc} (thực)",
+                gt = (thuc[thuc["Bưu Cục"] == bc].groupby("Ngày")["Đơn nhập"].sum()
+                      .reindex(ngay_du))                  # ngày thiếu số thực -> NaN: đường đứt, không nối chéo
+                gd = du_bao[du_bao["Bưu Cục"] == bc].groupby("Ngày")["Đơn nhập"].sum()
+                fig.add_trace(go.Scatter(x=gt.index, y=gt.values, name=f"{bc} (thực)", connectgaps=False,
                                          mode="lines+markers+text", legendgroup=bc, line=dict(color=mau),
-                                         text=key_labels(gt["Đơn nhập"], fmt_int), textposition="top center",
-                                         textfont=dict(color=mau, **LABEL_FONT), cliponaxis=False))
-                # Nối điểm thực cuối với dự báo để đường liền mạch, phần dự báo vẽ nét đứt.
-                gd2 = pd.concat([gt.tail(1), gd]) if not gt.empty else gd
-                fig.add_trace(go.Scatter(x=gd2["Ngày"], y=gd2["Đơn nhập"], name=f"{bc} (dự báo)",
-                                         mode="lines+markers+text", legendgroup=bc,
-                                         line=dict(dash="dash", color=mau),
-                                         # điểm nối (ngày thực cuối) đã có nhãn ở đường thực, không ghi lặp
-                                         text=[""] * (len(gd2) - len(gd)) + key_labels(gd["Đơn nhập"], fmt_int),
-                                         textposition="top center", textfont=dict(color=mau, **LABEL_FONT),
-                                         cliponaxis=False))
+                                         text=key_labels(gt.values, fmt_int), textposition="top center",
+                                         textfont=dict(color=mau, **LABEL_FONT), cliponaxis=False,
+                                         hovertemplate="%{x|%d/%m}<br>" + bc + " thực %{y:,.0f} đơn<extra></extra>"))
+                if not gd.empty:
+                    # nối từ điểm thực cuối (nếu sát ngày dự báo đầu) để đường liền, phần dự báo nét đứt
+                    noi = gt.dropna()
+                    noi = noi.tail(1) if len(noi) and (gd.index.min() - noi.index.max()).days <= 1 else noi.iloc[0:0]
+                    gd2 = pd.concat([noi, gd])
+                    fig.add_trace(go.Scatter(x=gd2.index, y=gd2.values, name=f"{bc} (dự báo)",
+                                             mode="lines+markers+text", legendgroup=bc,
+                                             line=dict(dash="dash", color=mau),
+                                             text=[""] * len(noi) + key_labels(gd.values, fmt_int),
+                                             textposition="top center", textfont=dict(color=mau, **LABEL_FONT),
+                                             cliponaxis=False,
+                                             hovertemplate="%{x|%d/%m}<br>" + bc + " dự báo %{y:,.0f} đơn<extra></extra>"))
             if len(g_db):
-                fig.add_vline(x=g_db.index.min(), line_color=MUTED, line_dash="dot")
-            fig.update_layout(height=400, title="Đơn nhập từng ngày (nét đứt: dự báo)")
+                fig.add_vline(x=g_db.index.min() - pd.Timedelta(hours=12), line_color=MUTED, line_dash="dot")
+                fig.add_annotation(x=g_db.index.min(), y=1, yref="paper", xanchor="left", showarrow=False,
+                                   text=f"Dự báo (lấy {lay_moi:%d/%m})", font=dict(size=11, color=MUTED))
+            fig.update_layout(height=420, title="Đơn nhập từng ngày (nét liền: thực tế · nét đứt: dự báo mới nhất)",
+                              legend=dict(orientation="h", y=-0.25), margin=dict(l=70, b=110))
             fig.update_xaxes(tickformat="%d/%m")
             fig.update_yaxes(title_text="Đơn nhập")
             plot_chart(fig, width="stretch")
-            hien = cap.pivot_table(index=["Ngày", "Loại"], columns="Bưu Cục", values="Đơn nhập",
-                                   aggfunc="sum").reset_index().sort_values("Ngày")
-            hien["Ngày"] = hien["Ngày"].dt.strftime("%d/%m/%Y")
-            st.dataframe(hien, hide_index=True, width="stretch",
-                         column_config={c: so for c in hien.columns if c not in ("Ngày", "Loại")})
+            if thieu_thuc:
+                st.caption("Sheet chưa có số thực tế ngày " + ", ".join(f"{x:%d/%m}" for x in thieu_thuc)
+                           + " (chỉ có dự báo cũ) nên đường thực tế bị ngắt ở các ngày này.")
+            bang = pd.concat([thuc, du_bao])
+            hien = bang.pivot_table(index=["Ngày", "Loại"], columns="Bưu Cục", values="Đơn nhập",
+                                    aggfunc="sum").reset_index().sort_values("Ngày", ascending=False)
+            bc_cols = [c for c in hien.columns if c not in ("Ngày", "Loại")]
+            if len(bc_cols) > 1:
+                hien["Tổng"] = hien[bc_cols].sum(axis=1)
+            st.dataframe(hien, hide_index=True, width="stretch", height=min(38 + 35 * len(hien) + 3, 460),
+                         column_config={"Ngày": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                                        **{c: so for c in hien.columns if c not in ("Ngày", "Loại")}})
 
     # ── Theo dõi từng ngày (mọi ngày, tính từ sheet gốc) ──────────────────
     with t[T_NGAY]:
