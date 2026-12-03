@@ -5336,20 +5336,87 @@ if PAGE == "van_hanh":
                 g["r"] = np.where(g["w"] > 0, g["_p"] / g["w"], np.nan)
                 return g
 
-            g_ca = ca_daily(s_ca)            # bảng: đúng khoảng đã chọn
+            g_ca = ca_daily(s_ca)            # ô số liệu: đúng khoảng đã chọn
             g_ca_chart = ca_daily(cs(M_CA))  # biểu đồ: ít nhất 7 ngày
+            pa_ca, pb_ca = cung_ky(a_vh, b_vh)
+            g_ca_ck = ca_daily(sl(scope(M_CA, bc_vh), pa_ca, pb_ca))   # cùng kỳ tháng trước, cùng bộ lọc
+            ky_ck_ca = f"{pa_ca:%d/%m}–{pb_ca:%d/%m}"
             if not g_ca.empty:
+                palette = [PRIMARY, "#7B61C9", "#2A9D8F", "#00B4D8"]
 
-                rows_ca = []
-                for ca in sorted(g_ca["Chiều"].unique()):
-                    sub_ca = g_ca[g_ca["Chiều"] == ca]
-                    rows_ca.append([esc(ca), f"{fmt_int(sub_ca['w'].sum())} đơn",
-                                    f"{wavg(sub_ca['r'], sub_ca['w']):,.2f}%"])
-                st.markdown(html_table(["Ca / loại hàng", "Sản lượng", "%GTC bình quân"], rows_ca),
-                            unsafe_allow_html=True)
+                def tong_ca(g, ca=None):
+                    """(sản lượng, %GTC bình quân gia quyền) của một ca, hoặc mọi ca đã chọn khi ca=None."""
+                    if g.empty:
+                        return 0.0, np.nan
+                    x = g if ca is None else g[g["Chiều"] == ca]
+                    w = float(x["w"].sum())
+                    return w, (wavg(x["r"], x["w"]) if w else np.nan)
+
+                # Ô số liệu: %GTC từng ca so với KPI công ty (viền xanh/đỏ) và cùng kỳ tháng trước (▲▼)
+                ca_list_ky = sorted(g_ca["Chiều"].unique())
+                muc = [("Tất cả ca đã chọn", None)] + [(c, c) for c in ca_list_ky]
+                so_cot = min(len(muc), 5)
+                for i0 in range(0, len(muc), so_cot):
+                    cot = st.columns(so_cot)
+                    for col, (ten, ca) in zip(cot, muc[i0:i0 + so_cot]):
+                        w, r = tong_ca(g_ca, ca)
+                        w_ck, r_ck = tong_ca(g_ca_ck, ca)
+                        if pd.notna(r_ck) and w_ck:
+                            delta = r - r_ck
+                            sub = f"so với cùng kỳ {ky_ck_ca} ({kpi_txt(round(r_ck, 2))}%)"
+                        else:
+                            delta, sub = None, f"chưa có số cùng kỳ {ky_ck_ca}"
+                        ky_txt = fmt_ky(a_vh, b_vh) + f" · {fmt_int(w)} đơn"
+                        if w_ck:
+                            ky_txt += f" ({(w - w_ck) / w_ck * 100:+.1f}% SL)"
+                        with col:
+                            st.markdown(metric_card(f"%GTC · {ten}", f"{r:,.2f}%", delta, "%", True,
+                                                    delta is not None, sub=sub, ky=ky_txt,
+                                                    target=t_gtc_vh, actual=r), unsafe_allow_html=True)
+
+                # So sánh từng ca: kỳ này / cùng kỳ / KPI công ty
+                cE, cF = st.columns(2)
+                with cE:
+                    fig_ss = go.Figure()
+                    nay = [tong_ca(g_ca, c)[1] for c in ca_list_ky]
+                    truoc = [tong_ca(g_ca_ck, c)[1] for c in ca_list_ky]
+                    fig_ss.add_trace(go.Bar(x=ca_list_ky, y=nay, name=f"Kỳ này {fmt_ky(a_vh, b_vh)}",
+                                            marker_color=PRIMARY, text=[pct_label(v) if pd.notna(v) else ""
+                                                                        for v in nay],
+                                            textposition="inside", insidetextanchor="end",
+                                            textfont=dict(color="#FFFFFF", **LABEL_FONT)))
+                    fig_ss.add_trace(go.Bar(x=ca_list_ky, y=truoc, name=f"Cùng kỳ {ky_ck_ca}",
+                                            marker_color="#9DB8D9", text=[pct_label(v) if pd.notna(v) else ""
+                                                                          for v in truoc],
+                                            textposition="inside", insidetextanchor="end",
+                                            textfont=dict(color="#1F2A44", **LABEL_FONT)))
+                    if t_gtc_vh:
+                        fig_ss.add_hline(y=t_gtc_vh, line_color=DANGER, line_dash="dash",
+                                         annotation_text=f"KPI {kpi_txt(t_gtc_vh)}%",
+                                         annotation_position="top right", annotation_bgcolor="#FFFFFF",
+                                         annotation_font=dict(color=DANGER, size=11))
+                    vals = [v for v in nay + truoc if pd.notna(v)] + ([t_gtc_vh] if t_gtc_vh else [])
+                    fig_ss.update_layout(barmode="group", height=430, title="%GTC theo ca: kỳ này · cùng kỳ · KPI",
+                                         legend=dict(orientation="h", y=-0.15))
+                    fig_ss.update_yaxes(ticksuffix="%", range=[max(0, min(vals) - 15) if vals else 0,
+                                                               min(105, max(vals) + 8) if vals else 100])
+                    plot_chart(fig_ss, width="stretch")
+                with cF:
+                    fig_sl = go.Figure()
+                    sl_nay = [tong_ca(g_ca, c)[0] for c in ca_list_ky]
+                    sl_truoc = [tong_ca(g_ca_ck, c)[0] for c in ca_list_ky]
+                    fig_sl.add_trace(go.Bar(x=ca_list_ky, y=sl_nay, name=f"Kỳ này {fmt_ky(a_vh, b_vh)}",
+                                            marker_color=PRIMARY, text=[num_label(v) for v in sl_nay],
+                                            textposition="outside", cliponaxis=False))
+                    fig_sl.add_trace(go.Bar(x=ca_list_ky, y=sl_truoc, name=f"Cùng kỳ {ky_ck_ca}",
+                                            marker_color="#9DB8D9", text=[num_label(v) if v else ""
+                                                                          for v in sl_truoc],
+                                            textposition="outside", cliponaxis=False))
+                    fig_sl.update_layout(barmode="group", height=430, title="Sản lượng theo ca: kỳ này · cùng kỳ",
+                                         legend=dict(orientation="h", y=-0.15))
+                    plot_chart(fig_sl, width="stretch")
 
                 cC, cD = st.columns(2)
-                palette = [PRIMARY, "#7B61C9", "#2A9D8F", "#00B4D8"]
                 with cC:
                     fig_ca1 = go.Figure()
                     for i, ca in enumerate(sorted(g_ca_chart["Chiều"].unique())):
@@ -5360,7 +5427,7 @@ if PAGE == "van_hanh":
                                                  hoverinfo="x+y+name", text=point_labels(sub_ca["w"], num_label),
                                                  textposition="inside", insidetextanchor="middle",
                                                  textfont=dict(color="#FFFFFF", **LABEL_FONT)))
-                    fig_ca1.update_layout(barmode="stack", title="Sản lượng theo ca", height=430)
+                    fig_ca1.update_layout(barmode="stack", title="Sản lượng theo ca từng ngày", height=430)
                     fig_ca1.update_xaxes(tickformat="%d/%m")
                     plot_chart(fig_ca1, width="stretch")
                 with cD:
@@ -5377,7 +5444,11 @@ if PAGE == "van_hanh":
                                                      textposition=pos_ca[i][0], cliponaxis=False,
                                                      textfont=dict(color=palette[i % len(palette)],
                                                                    **LABEL_FONT)))
-                    fig_ca2.update_layout(title="%GTC theo ca", height=430)
+                    if t_gtc_vh:
+                        fig_ca2.add_hline(y=t_gtc_vh, line_color=DANGER, line_dash="dash",
+                                          annotation_text=f"KPI {kpi_txt(t_gtc_vh)}%",
+                                          annotation_position="bottom right")
+                    fig_ca2.update_layout(title="%GTC theo ca từng ngày", height=430)
                     fig_ca2.update_yaxes(ticksuffix="%")
                     fig_ca2.update_xaxes(tickformat="%d/%m")
                     plot_chart(fig_ca2, width="stretch")
