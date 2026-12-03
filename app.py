@@ -3583,27 +3583,8 @@ def tuong_quan_tab(LN: pd.DataFrame, LN_ck: pd.DataFrame, LN_bc: pd.DataFrame, a
                           title="Năng suất · đơn giá TB/đơn · sản lượng tính lương theo ngày")
         plot_chart(fig, width="stretch")
 
-    # ── 6. Bảng chi tiết nhân viên ──────────────────────────────────────
-    if len(nv):
-        section("Bảng sản lượng · năng suất · lương từng nhân viên")
-        bang = nv.sort_values("Năng suất", ascending=False).reset_index(drop=True)
-        bang.insert(0, "Hạng NS", range(1, len(bang) + 1))
-        bang = bang[["Hạng NS", "Nhân viên", "Bưu Cục", "Ngày công", "Sản lượng", "GTC", "LTC", "Năng suất", "%GTC",
-                     "Tổng lương", "Lương/ngày", "Đơn giá/đơn"]].round({"Tổng lương": 0, "Lương/ngày": 0,
-                                                                       "Đơn giá/đơn": 0, "Ngày công": 0})
-        st.dataframe(bang, hide_index=True, width="stretch", height=min(38 + 35 * len(bang) + 3, 520), column_config={
-            "Hạng NS": st.column_config.NumberColumn("Hạng năng suất", pinned=True, width="small"),
-            "Nhân viên": st.column_config.TextColumn(pinned=True),
-            "Ngày công": st.column_config.NumberColumn(format="%d"),
-            "Sản lượng": st.column_config.NumberColumn("Sản lượng (đơn)", format="localized"),
-            "GTC": st.column_config.NumberColumn(format="localized"), "LTC": st.column_config.NumberColumn(format="localized"),
-            "Năng suất": st.column_config.NumberColumn("Năng suất (đơn/ngày)", format="%.1f"),
-            "%GTC": st.column_config.NumberColumn(format="%.1f%%"),
-            "Tổng lương": st.column_config.NumberColumn("Tổng lương (đ)", format="localized"),
-            "Lương/ngày": st.column_config.NumberColumn("Lương/ngày (đ)", format="localized"),
-            "Đơn giá/đơn": st.column_config.NumberColumn("Đơn giá/đơn (đ)", format="%.0f")})
-        if nv_chon:
-            st.caption(f"Bảng và biểu đồ tương quan hiện cả bưu cục để so {nv_chon} với đồng nghiệp.")
+    if len(nv) and nv_chon:
+        st.caption(f"Biểu đồ tương quan và đơn giá hiện cả bưu cục để so {nv_chon} với đồng nghiệp.")
 
 
 _MEDALS = ("🥇", "🥈", "🥉")
