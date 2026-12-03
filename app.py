@@ -3354,44 +3354,6 @@ def luong_tab(LN: pd.DataFrame, a, b, all_bc: bool, LN_ck: pd.DataFrame | None =
         fig_nv.update_yaxes(automargin=True, tickfont=dict(size=13))
         plot_chart(fig_nv, ky=fmt_ky(a, b), width="stretch")
 
-    section("Bảng lương theo nhân viên")
-    agg_cols = {"Nhân viên": (c["nv"], "last"), "Bưu cục": ("Bưu Cục", "last"),
-                "Ngày công": ("_ngay", "sum"), "Đơn gán giao": ("_gan", "sum"),
-                "Đơn giao tính lương": ("_giao", "sum"), "Đơn lấy tính lương": ("_lay", "sum"),
-                "Tổng lương": ("_tong", "sum"), "Lương đảm bảo": ("_db", "sum")}
-    if c["tn"]:
-        agg_cols["Thâm niên"] = (c["tn"], "last")
-    t = d.sort_values("Ngày").groupby("MaNV").agg(**agg_cols).reset_index(drop=True)
-    t["Nhân viên"] = t["Nhân viên"].map(staff_label)
-    t["Giao TB/ngày"] = np.where(t["Ngày công"] > 0, t["Đơn giao tính lương"] / t["Ngày công"], 0)
-    t["Lương TB/ngày"] = np.where(t["Ngày công"] > 0, t["Tổng lương"] / t["Ngày công"], 0)
-    ma = d.sort_values("Ngày").groupby("MaNV")[c["nv"]].last().map(staff_label)
-    luong_ck = ck.groupby("MaNV")["_tong"].sum() if co_ck else pd.Series(dtype=float)
-    t["Cùng kỳ"] = t["Nhân viên"].map({v: luong_ck.get(k_, np.nan) for k_, v in ma.items()})
-    t["Tăng/giảm"] = t["Tổng lương"] - t["Cùng kỳ"]
-    t = t.sort_values("Tổng lương", ascending=False).reset_index(drop=True)
-    t.insert(0, "Hạng", range(1, len(t) + 1))
-    # Cột quan trọng (tổng lương, lương TB/ngày) đứng ngay sau tên; tên nhân viên ghim bên trái khi cuộn ngang;
-    # tên cột rút gọn để bảng không bị cắt trên màn hình nhỏ.
-    order = ["Hạng", "Nhân viên", "Tổng lương", "Cùng kỳ", "Tăng/giảm", "Lương TB/ngày", "Ngày công", "Bưu cục"] + (
-        ["Thâm niên"] if c["tn"] else []) + [
-        "Đơn gán giao", "Đơn giao tính lương", "Giao TB/ngày", "Đơn lấy tính lương", "Lương đảm bảo"]
-    t = t[order].rename(columns={"Tổng lương": "Tổng lương (đ)", "Lương TB/ngày": "Lương TB/ngày (đ)",
-                                 "Cùng kỳ": f"Cùng kỳ {pa:%d/%m}–{pb:%d/%m} (đ)", "Tăng/giảm": "Tăng/giảm (đ)",
-                                 "Lương đảm bảo": "Lương đảm bảo (đ)", "Đơn gán giao": "Gán giao",
-                                 "Đơn giao tính lương": "Giao TL", "Đơn lấy tính lương": "Lấy TL"})
-    for k in ("Tổng lương (đ)", "Lương TB/ngày (đ)", "Lương đảm bảo (đ)", "Tăng/giảm (đ)",
-              f"Cùng kỳ {pa:%d/%m}–{pb:%d/%m} (đ)"):
-        t[k] = t[k].round(0)
-    so = st.column_config.NumberColumn(format="localized")
-    st.dataframe(t, hide_index=True, width="stretch", column_config={
-        k: so for k in t.columns if k not in ("Hạng", "Nhân viên", "Bưu cục", "Thâm niên", "Giao TB/ngày")}
-        | {"Giao TB/ngày": st.column_config.NumberColumn(format="%.1f"),
-           "Nhân viên": st.column_config.TextColumn(pinned=True),
-           "Hạng": st.column_config.NumberColumn(pinned=True, width="small")})
-    st.caption(f"Cùng kỳ: cùng khoảng ngày của tháng trước ({fmt_ky(pa, pb)}); trống là nhân viên chưa có lương "
-               "trong kỳ đó (vd. mới vào làm). TL = tính lương. Bảng cuộn ngang được, cột Nhân viên luôn giữ bên trái.")
-
 
 # ── Tương quan sản lượng · năng suất · lương ───────────────────────────
 MAU_BC = ["#0077B6", "#7B61C9", "#2A9D8F", "#FF8C00", "#6C757D"]
