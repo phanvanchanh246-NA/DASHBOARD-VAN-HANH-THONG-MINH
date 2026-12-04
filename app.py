@@ -7759,6 +7759,18 @@ def ev_tuyen_params(ev: dict) -> dict:
     return {"tang": tang, "du": du, "tu": tu, "so": so, "nguong_ngay": ng, "lui": bool(ng) or pd.isna(tu)}
 
 
+def ev_nguong_nv(d: pd.DataFrame, ngay, so_ngay: int, gtc_min: float) -> pd.Series:
+    """Ngưỡng tải riêng từng nhân viên (MaNV -> đơn): đơn gán cao nhất trong <so_ngay> ngày TRƯỚC `ngay` mà %GTC
+    ngày đó vẫn đạt mức tối thiểu (MAXIFS của tab Cảnh báo tuyến). `d` cần cột MaNV, Ngày, Gán, GTC."""
+    if not so_ngay or d is None or d.empty:
+        return pd.Series(dtype=float)
+    ngay = pd.Timestamp(ngay)
+    w = d[(d["Ngày"] >= ngay - pd.Timedelta(days=so_ngay)) & (d["Ngày"] < ngay)]
+    w = w.groupby(["MaNV", "Ngày"])[["Gán", "GTC"]].sum().reset_index()
+    w = w[(w["Gán"] > 0) & (w["GTC"] / w["Gán"].where(w["Gán"] > 0) * 100 >= gtc_min - 1e-9)]
+    return w.groupby("MaNV")["Gán"].max()
+
+
 def ev_tuyen_df(ev: dict, ngay, gtc_min: float) -> pd.DataFrame:
     """Cảnh báo từng tuyến (mỗi nhân viên một tuyến) cho NGÀY bất kỳ, cùng luật của tab Cảnh báo tuyến:
     - đơn gán vượt ngưỡng tải bưu cục (hàng về mỗi NV): %GTC dưới mức tối thiểu là "Quá tải",
@@ -7787,12 +7799,7 @@ def ev_tuyen_df(ev: dict, ngay, gtc_min: float) -> pd.DataFrame:
     thuong = k.groupby(["MaNV", "Ngày"])["Gán"].sum().groupby("MaNV").mean()
     # ngưỡng tải riêng từng nhân viên: đơn gán cao nhất trong <nguong_ngay> ngày trước ngày xem mà %GTC ngày đó
     # vẫn đạt mức tối thiểu (MAXIFS của sheet); chưa có ngày đạt thì dùng định mức bưu cục.
-    nguong_nv = pd.Series(dtype=float)
-    if p["nguong_ngay"]:
-        w = d[(d["Ngày"] >= ngay - pd.Timedelta(days=p["nguong_ngay"])) & (d["Ngày"] < ngay)]
-        w = w.groupby(["MaNV", "Ngày"])[["Gán", "GTC"]].sum().reset_index()
-        w = w[(w["Gán"] > 0) & (w["GTC"] / w["Gán"].where(w["Gán"] > 0) * 100 >= gtc_min - 1e-9)]
-        nguong_nv = w.groupby("MaNV")["Gán"].max()
+    nguong_nv = ev_nguong_nv(d, ngay, p["nguong_ngay"], gtc_min)
     x = d[(d["Ngày"] == ngay) & (d["Gán"].fillna(0) > 0)]
     if x.empty:
         return pd.DataFrame()
@@ -7842,6 +7849,112 @@ def ev_tuyen_df(ev: dict, ngay, gtc_min: float) -> pd.DataFrame:
     return x.sort_values(["Bưu Cục", "%GTC"]).reset_index(drop=True)[cols]
 
 
+def ev_du_bao(ev: dict, gtc_min: float) -> dict:
+    """Dự báo nhân sự cho các ngày SAU ngày mới nhất có số liệu năng suất (n0).
+
+    Hàng về ngày D = đơn nhập mới ngày D (Capacity, lần lấy dự báo mới nhất) + đơn GTB ngày D-1 (đơn gán − GTC:
+    giao thất bại thì hôm sau phải gán giao lại). Đã đối chiếu số thực: lệch TB 11% (chỉ lấy đơn nhập: lệch 27%).
+    - Ngày mai (n0 + 1): GTB là số thực của n0. Các ngày sau: GTB ước = hàng về dự kiến × tỷ lệ GTB 7 ngày gần nhất.
+    - NV cần = hàng về dự kiến ÷ định mức hàng về/NV của bưu cục, làm tròn lên.
+    - Từng nhân viên ngày mai: GTB của chính người đó hôm nay (quay lại tuyến) + phần đơn nhập mới chia theo tỷ trọng
+      đơn gán 7 ngày gần nhất của người đó trong bưu cục (chỉ tính người có đi giao hôm nay). So với ngưỡng tải riêng
+      (đơn gán cao nhất 30 ngày mà vẫn đạt %GTC tối thiểu; chưa có thì định mức bưu cục).
+    Trả về {"n0", "bc": theo ngày × bưu cục, "nv": từng nhân viên ngày mai, "nguon": cách lấy đơn nhập ngày mai}."""
+    rong = {"n0": pd.NaT, "bc": pd.DataFrame(), "nv": pd.DataFrame(), "nguon": {}}
+    ns = hr_daily(DF_NSGTC)
+    ns = ns[ns["Gán"] > 0]
+    cap, hv = ev.get("capacity"), ev_hv_nv(ev)
+    if ns.empty or cap is None or cap.empty or not hv:
+        return rong
+    n0 = pd.Timestamp(ns["Ngày"].max())
+    hom = ns[ns["Ngày"] == n0]
+    w7 = ns[(ns["Ngày"] > n0 - pd.Timedelta(days=7)) & (ns["Ngày"] <= n0)]
+    cap = cap.copy()
+    cap["_lay"] = pd.to_datetime(cap["Ngày lấy"], format="%d/%m/%Y", errors="coerce")
+    thuc = cap[cap["Loại"] == "Thực"]
+    fc = cap[cap["Loại"] != "Thực"]
+    fc = fc[(fc["_lay"] == fc["_lay"].max()) & (fc["Ngày"] > n0)] if not fc.empty else fc
+    lay_moi = fc["_lay"].max() if not fc.empty else pd.NaT
+    ngay_fc = sorted(set(fc["Ngày"]) | {n0 + pd.Timedelta(days=1)})
+    # chỉ lấy chuỗi ngày LIỀN NHAU từ ngày mai (thiếu một ngày thì không tính được GTB chuyển sang các ngày sau)
+    lien = []
+    for i, d in enumerate(ngay_fc):
+        if d != n0 + pd.Timedelta(days=i + 1):
+            break
+        lien.append(d)
+    hang, nguon = [], {}
+    for bc, h in hom.groupby("Bưu cục"):
+        dm = hv.get(norm(bc))
+        if not dm:
+            continue
+        gtb = float((h["Gán"] - h["GTC"]).clip(lower=0).sum())
+        w = w7[w7["Bưu cục"] == bc]
+        ty_gtb = float((w["Gán"] - w["GTC"]).clip(lower=0).sum() / w["Gán"].sum()) if w["Gán"].sum() else 0.0
+        t_bc = thuc[thuc["Bưu Cục"].map(norm) == norm(bc)].sort_values("Ngày")
+        f_bc = fc[fc["Bưu Cục"].map(norm) == norm(bc)].groupby("Ngày")["Đơn nhập"].sum()
+        for i, d in enumerate(lien):
+            if d in f_bc.index and pd.notna(f_bc[d]):
+                dn, ng = float(f_bc[d]), f"dự báo lấy {lay_moi:%d/%m}"
+            elif i == 0 and not t_bc.empty:
+                dn, ng = float(t_bc["Đơn nhập"].tail(7).mean()), "TB 7 ngày thực tế gần nhất (chưa có dự báo)"
+            else:
+                break
+            if i == 0:
+                nguon[bc] = ng
+            hv_d = dn + gtb
+            hang.append({"Ngày": d, "Bưu Cục": bc, "Đơn nhập": dn, "GTB chuyển sang": gtb, "Hàng về dự kiến": hv_d,
+                         "NV cần": float(np.ceil(hv_d / dm)), "NV hiện có": float(h["MaNV"].nunique()),
+                         "Ngày mai": i == 0})
+            gtb = hv_d * ty_gtb
+    bc_df = pd.DataFrame(hang)
+    if bc_df.empty:
+        return {**rong, "n0": n0}
+    # ── Từng nhân viên, ngày mai ──
+    d1 = lien[0]
+    so_ng = ev_tuyen_params(ev)["nguong_ngay"] or 30
+    nguong = ev_nguong_nv(ns, d1, so_ng, gtc_min)
+    nv_rows = []
+    for bc, h in hom.groupby("Bưu cục"):
+        r_bc = bc_df[(bc_df["Bưu Cục"] == bc) & (bc_df["Ngày"] == d1)]
+        if r_bc.empty:
+            continue
+        dn = float(r_bc["Đơn nhập"].iloc[0])
+        w = w7[(w7["Bưu cục"] == bc) & w7["MaNV"].isin(h["MaNV"])]
+        tong7 = w.groupby("MaNV")["Gán"].sum()
+        g7 = w.groupby("MaNV")[["Gán", "GTC"]].sum()
+        for _, r in h.iterrows():
+            ty_trong = float(tong7.get(r["MaNV"], 0) / tong7.sum()) if tong7.sum() else 1 / len(h)
+            gtb_nv = max(float(r["Gán"] - r["GTC"]), 0.0)
+            moi = ty_trong * dn
+            gtc7 = (float(g7.loc[r["MaNV"], "GTC"] / g7.loc[r["MaNV"], "Gán"] * 100)
+                    if r["MaNV"] in g7.index and g7.loc[r["MaNV"], "Gán"] else np.nan)
+            ng = nguong.get(r["MaNV"], np.nan)
+            nv_rows.append({"Bưu Cục": bc, "MaNV": r["MaNV"], "Nhân viên": r["Nhân viên"],
+                            "Gán hôm nay": float(r["Gán"]), "GTC hôm nay": float(r["GTC"]),
+                            "GTB chuyển sang": gtb_nv, "Đơn mới dự kiến": moi, "Dự kiến gán": gtb_nv + moi,
+                            "Ngưỡng": float(ng) if pd.notna(ng) else float(hv.get(norm(bc), np.nan)),
+                            "Ngưỡng riêng": pd.notna(ng), "%GTC 7 ngày": gtc7})
+    nv = pd.DataFrame(nv_rows)
+    if not nv.empty:
+        nv["Tải so với ngưỡng"] = nv["Dự kiến gán"] / nv["Ngưỡng"].where(nv["Ngưỡng"] > 0) * 100
+        nv["GTB dự kiến"] = nv["Dự kiến gán"] * (1 - nv["%GTC 7 ngày"].fillna(gtc_min) / 100)
+        co_qua = set(nv.loc[nv["Tải so với ngưỡng"] > 100, "Bưu Cục"])
+
+        def nhan(r) -> str:
+            t = r["Tải so với ngưỡng"]
+            if pd.isna(t):
+                return "Chưa có ngưỡng"
+            if t > 100:
+                return "Quá tải" + (" (GTC thấp)" if pd.notna(r["%GTC 7 ngày"]) and r["%GTC 7 ngày"] < gtc_min else "")
+            if t >= 90:
+                return "Sát ngưỡng"
+            if t < 60 and r["Bưu Cục"] in co_qua:
+                return "Còn dư tải"
+            return "Ổn"
+        nv["Cảnh báo"] = nv.apply(nhan, axis=1)
+    return {"n0": n0, "bc": bc_df, "nv": nv, "nguon": nguon}
+
+
 def event_page() -> None:
     ev = event_data()
     if ev["loi"]:
@@ -7874,54 +7987,86 @@ def event_page() -> None:
     ngay_df = ngay_all[(ngay_all["Ngày"] >= a_ev) & (ngay_all["Ngày"] <= b_ev)] if not ngay_all.empty else ngay_all
     so = st.column_config.NumberColumn(format="localized")
     pct = st.column_config.NumberColumn(format="%.1f%%")
+    db = ev_du_bao(ev, gtc_min)
+    db_bc, db_nv = theo_bc(db["bc"]), theo_bc(db["nv"])
+
+    def du_bao_mai(bcf: pd.DataFrame, nvf: pd.DataFrame) -> None:
+        """Ngày mai: hàng về dự kiến, NV cần và nhân viên có nguy cơ quá tải (đơn gán dự kiến vượt ngưỡng)."""
+        if bcf.empty:
+            return
+        mai = bcf[bcf["Ngày mai"]]
+        d1 = pd.Timestamp(mai["Ngày"].iloc[0])
+        section(f"Dự báo ngày mai {d1:%d/%m/%Y} — nhân viên có nguy cơ quá tải")
+        n_hv, n_dn, n_gtb = mai["Hàng về dự kiến"].sum(), mai["Đơn nhập"].sum(), mai["GTB chuyển sang"].sum()
+        can, co = mai["NV cần"].sum(), mai["NV hiện có"].sum()
+        qua = nvf[nvf["Cảnh báo"].str.startswith("Quá tải")] if not nvf.empty else nvf
+        sat = nvf[nvf["Cảnh báo"] == "Sát ngưỡng"] if not nvf.empty else nvf
+        ky_mai = f"Ngày {d1:%d/%m/%Y}"
+        k1, k2, k3, k4 = st.columns(4)
+        for col, (tt, v, sub, acc) in zip((k1, k2, k3, k4), (
+                ("Hàng về dự kiến (đơn)", fmt_int(n_hv),
+                 f"đơn nhập {fmt_int(n_dn)} + GTB hôm nay {fmt_int(n_gtb)}", True),
+                ("NV cần (người)", fmt_int(can),
+                 f"{db['n0']:%d/%m} có {fmt_int(co)} NV đi giao · " + (f"thiếu {fmt_int(can - co)}" if can > co
+                                                                      else f"thừa {fmt_int(co - can)}" if co > can
+                                                                      else "vừa đủ"), can > co),
+                ("NV quá tải dự kiến", f"{len(qua)}/{len(nvf)}",
+                 (f"vượt ngưỡng tổng {fmt_int((qua['Dự kiến gán'] - qua['Ngưỡng']).sum())} đơn"
+                  if len(qua) else "không có ai vượt ngưỡng") + (f" · {len(sat)} sát ngưỡng" if len(sat) else ""),
+                 len(qua) > 0),
+                ("GTB dự kiến (đơn)", fmt_int(nvf["GTB dự kiến"].sum()) if not nvf.empty else "—",
+                 "theo %GTC 7 ngày của từng người, chuyển sang ngày kia", False))):
+            with col:
+                st.markdown(metric_card(tt, v, None, sub=sub, accent=acc, ky=ky_mai), unsafe_allow_html=True)
+        if nvf.empty:
+            return
+        g = nvf.sort_values("Tải so với ngưỡng", na_position="first")
+        mau_cb = {"Quá tải": DANGER, "Sát ngưỡng": ACCENT, "Còn dư tải": SUCCESS}
+        mau = [next((m for k, m in mau_cb.items() if c.startswith(k)), PRIMARY) for c in g["Cảnh báo"]]
+        ten = g["Nhân viên"].map(esc)
+        fig = go.Figure()
+        fig.add_trace(go.Bar(y=ten, x=g["GTB chuyển sang"], orientation="h", name="GTB hôm nay gán lại",
+                             marker_color="#F4A3A8",
+                             hovertemplate="%{y}<br>GTB hôm nay gán lại %{x:,.0f} đơn<extra></extra>"))
+        fig.add_trace(go.Bar(y=ten, x=g["Đơn mới dự kiến"], orientation="h", name="Đơn nhập mới (dự kiến)",
+                             marker_color=mau,
+                             text=[f"{fmt_int(v)}/{fmt_int(n)} · {c.replace(' (GTC thấp)', '*')}" if pd.notna(n)
+                                   else f"{fmt_int(v)} · {c}" for v, n, c in zip(g["Dự kiến gán"], g["Ngưỡng"],
+                                                                                g["Cảnh báo"])],
+                             textposition="outside", cliponaxis=False, textfont=dict(size=11),
+                             customdata=np.stack([g["Dự kiến gán"], g["Ngưỡng"], g["%GTC 7 ngày"].fillna(-1),
+                                                  g["Gán hôm nay"], g["GTC hôm nay"],
+                                                  g["Tải so với ngưỡng"].fillna(0), g["Cảnh báo"]], axis=-1),
+                             hovertemplate="%{y}<br>Đơn mới dự kiến %{x:,.0f}<br><b>Dự kiến gán %{customdata[0]:,.0f}"
+                                           "</b> · ngưỡng %{customdata[1]:,.0f} (%{customdata[5]:.0f}%)<br>"
+                                           "<b>%{customdata[6]}</b><br>Hôm nay gán %{customdata[3]:,.0f}, "
+                                           "GTC %{customdata[4]:,.0f}<br>%GTC 7 ngày %{customdata[2]:.1f}%"
+                                           "<extra></extra>"))
+        fig.add_trace(go.Scatter(y=ten, x=g["Ngưỡng"], mode="markers", name="Ngưỡng tải",
+                                 marker=dict(symbol="line-ns", size=16, line=dict(width=2, color=TEXT)),
+                                 hovertemplate="%{y}<br>Ngưỡng %{x:,.0f} đơn<extra></extra>"))
+        x_max = float(np.nanmax(np.r_[g["Dự kiến gán"].to_numpy(dtype=float), g["Ngưỡng"].to_numpy(dtype=float)]))
+        fig.update_layout(barmode="stack", height=max(380, 26 * len(g) + 150), bargap=0.3,
+                          title="Đơn gán dự kiến so với ngưỡng tải",
+                          legend=dict(orientation="h", y=-0.06 if len(g) > 20 else -0.15),
+                          margin=dict(l=10, r=30, t=70, b=60))
+        fig.update_xaxes(range=[0, x_max * 1.55 or 1], title_text="Đơn")
+        fig.update_yaxes(automargin=True, tickfont=dict(size=11))
+        plot_chart(fig, ky=ky_mai, width="stretch")
+        nguon = sorted({v for k, v in db["nguon"].items() if k in set(mai["Bưu Cục"])})
+        st.caption(
+            "Nhãn: đơn gán dự kiến/ngưỡng tải · cảnh báo (* là %GTC 7 ngày dưới mức tối thiểu); chạm vào cột để "
+            "xem chi tiết. Dự kiến gán của một nhân viên = đơn GTB hôm nay của chính người đó (gán giao lại trên tuyến) + phần đơn "
+            "nhập mới của bưu cục chia theo tỷ trọng đơn gán 7 ngày gần nhất của người đó. Ngưỡng tải = đơn gán cao "
+            f"nhất 30 ngày qua mà vẫn đạt %GTC ≥ {kpi_txt(gtc_min)}% (chưa có thì lấy định mức bưu cục). "
+            "Quá tải: vượt ngưỡng · Sát ngưỡng: từ 90% · Còn dư tải: dưới 60% khi bưu cục có người quá tải, nhận đơn "
+            "chuyển sang. Đơn nhập ngày mai: " + ("; ".join(nguon) or "—") + ". Thử trên 40 ngày gần nhất: sai số TB "
+            "khoảng 19% mỗi người (lấy luôn số gán hôm nay: 23%).")
 
     # Tab đầu: Capacity (đơn nhập thực tế + dự báo) và nhân sự cần theo từng ngày; bỏ tab Đơn nhập riêng.
-    tabs_ev = ['Capacity - Nhân sự Cần', 'Cảnh báo tuyến', '%GTC nhân viên', 'Định mức nhân sự', 'Nhận định AI']
-    T_NGAY, T_TUYEN, T_NV, T_DINH, T_AI = range(5)
+    tabs_ev = ['Capacity - Nhân sự Cần', 'Cảnh báo tuyến', '%GTC nhân viên', 'Nhận định AI']
+    T_NGAY, T_TUYEN, T_NV, T_AI = range(4)
     t = st.tabs(tabs_ev, key="tabs_ev", default=goto_tab("van_hanh_event", tabs_ev))
-
-    # ── Định mức nhân sự (khối 1 tab Vận hành hằng ngày, 7 ngày gần nhất) ──────
-    with t[T_DINH]:
-        dm = theo_bc(ev.get("peak"))
-        section(ev.get("peak_tieu_de") or "Định mức nhân sự")
-        if dm is None or dm.empty:
-            note("Chưa đọc được bảng định mức nhân sự (khối 1 tab Vận hành hằng ngày).")
-        else:
-            col = lambda *k: next((c for c in dm.columns if all(x in norm(c) for x in k)), None)   # noqa: E731
-            c_giao, c_can, c_du = col("nv giao"), col("nv can"), col("thua")
-            c_tb, c_max, c_dm = col("hang ve tb"), col("hang ve cao nhat"), col("dinh muc")
-            nv_co = float(dm[c_giao].sum()) if c_giao else np.nan
-            can = float(dm[c_can].sum()) if c_can else np.nan
-            k1, k2, k3, k4 = st.columns(4)
-            for cot, (tt, v, sub, acc) in zip((k1, k2, k3, k4), (
-                    ("NV giao (người)", fmt_int(nv_co) if pd.notna(nv_co) else "—", "có đi giao trong 7 ngày qua", False),
-                    ("NV cần ngày cao nhất (người)", fmt_int(can) if pd.notna(can) else "—",
-                     "hàng về cao nhất 7 ngày ÷ định mức", False),
-                    ("Thừa / thiếu (người)", (f"{nv_co - can:+,.0f}".replace(",", ".")
-                                              if pd.notna(nv_co) and pd.notna(can) else "—"),
-                     ("thiếu người" if nv_co < can else "đủ người") if pd.notna(nv_co) and pd.notna(can) else "",
-                     pd.notna(nv_co) and pd.notna(can) and nv_co < can),
-                    ("Hàng về TB/ngày (đơn)", fmt_int(dm[c_tb].sum()) if c_tb else "—",
-                     f"cao nhất {fmt_int(dm[c_max].sum())}" if c_max else "", False))):
-                with cot:
-                    st.markdown(metric_card(tt, v, None, sub=sub, accent=acc, ky="7 ngày gần nhất"),
-                                unsafe_allow_html=True)
-            if c_giao and c_can:
-                fig = go.Figure()
-                fig.add_trace(go.Bar(x=dm["Bưu Cục"], y=dm[c_giao], name="NV giao (7 ngày qua)",
-                                     marker_color=PRIMARY_SOFT, text=dm[c_giao].map(fmt_int), textposition="outside",
-                                     cliponaxis=False))
-                fig.add_trace(go.Bar(x=dm["Bưu Cục"], y=dm[c_can], name="NV cần ngày cao nhất", marker_color=PRIMARY,
-                                     text=dm[c_can].map(fmt_int), textposition="outside", cliponaxis=False))
-                fig.update_layout(barmode="group", height=360, title="Nhân viên hiện có và cần cho ngày hàng về cao nhất")
-                fig.update_yaxes(title_text="Nhân viên",
-                                 range=[0, float(max(dm[c_giao].max(), dm[c_can].max())) * 1.3 or 1])
-                plot_chart(fig, ky="7 ngày gần nhất", width="stretch")
-            st.caption("Định mức hàng về/NV nhập tay trên sheet (ô chữ xanh); dashboard dùng đúng định mức này "
-                       "để tính NV cần ở tab Theo dõi từng ngày và ngưỡng tải ở tab Cảnh báo tuyến.")
-        if p:
-            with st.expander("Thông số", key="exp_ev_params"):
-                st.markdown("\n".join(f"- **{esc(k)}:** {esc(v)}" for k, v in p.items() if v))
 
     # ── Đơn nhập từng ngày (Capacity nhập BC) ────────────────────────────
     with t[T_NGAY]:
@@ -8025,18 +8170,47 @@ def event_page() -> None:
             plot_chart(fig, width="stretch")
             fig2 = go.Figure()
             g2 = ngay_df.groupby("Ngày")[["NV đi giao", "NV cần"]].sum(min_count=1).reset_index()
+            # Các ngày dự báo (sau ngày mới nhất có số liệu): chỉ hiện khi khoảng xem tới ngày mới nhất.
+            g_db = (db_bc.groupby("Ngày")[["NV cần", "NV hiện có", "Hàng về dự kiến"]].sum().reset_index()
+                    if not db_bc.empty and pd.Timestamp(b_ev) >= db["n0"] else pd.DataFrame())
             fig2.add_trace(go.Bar(x=g2["Ngày"], y=g2["NV đi giao"], name="NV đi giao", marker_color=PRIMARY_SOFT,
-                                  text=[fmt_int(v) for v in g2["NV đi giao"]], textposition="outside", cliponaxis=False))
-            fig2.add_trace(go.Bar(x=g2["Ngày"], y=g2["NV cần"], name="NV cần (theo hàng về)", marker_color=PRIMARY,
-                                  text=[fmt_int(v) if pd.notna(v) else "" for v in g2["NV cần"]],
+                                  offsetgroup="co", text=[fmt_int(v) for v in g2["NV đi giao"]],
                                   textposition="outside", cliponaxis=False))
-            fig2.update_layout(height=360, barmode="group", title="Nhân viên đi giao và cần theo hàng về",
+            fig2.add_trace(go.Bar(x=g2["Ngày"], y=g2["NV cần"], name="NV cần (theo hàng về)", marker_color=PRIMARY,
+                                  offsetgroup="can", text=[fmt_int(v) if pd.notna(v) else "" for v in g2["NV cần"]],
+                                  textposition="outside", cliponaxis=False))
+            dinh = [g2[["NV đi giao", "NV cần"]].to_numpy(dtype=float)]
+            if not g_db.empty:
+                lech = g_db["NV cần"] - g_db["NV hiện có"]
+                # ngày dự báo: cột nhạt = số NV đi giao ngày mới nhất (đang có), cột đậm = NV cần dự báo
+                fig2.add_trace(go.Bar(x=g_db["Ngày"], y=g_db["NV hiện có"], offsetgroup="co",
+                                      name=f"NV đang có (đi giao ngày {db['n0']:%d/%m})", marker_color="#E3E7EE",
+                                      text=[fmt_int(v) for v in g_db["NV hiện có"]], textposition="outside",
+                                      cliponaxis=False, hovertemplate="%{x|%d/%m}<br>NV đang có %{y:,.0f}<extra></extra>"))
+                fig2.add_trace(go.Bar(
+                    x=g_db["Ngày"], y=g_db["NV cần"], offsetgroup="can", name="NV cần dự báo (đỏ: thiếu · xanh: đủ)",
+                    marker=dict(color=[DANGER if x > 0 else SUCCESS for x in lech]),
+                    text=[fmt_int(c) for c in g_db["NV cần"]], textposition="outside", cliponaxis=False,
+                    customdata=np.stack([g_db["Hàng về dự kiến"], g_db["NV hiện có"], lech], axis=-1),
+                    hovertemplate="%{x|%d/%m} dự báo<br>NV cần %{y:,.0f} (đang có %{customdata[1]:,.0f}, "
+                                  "lệch %{customdata[2]:+,.0f})"
+                                  "<br>Hàng về dự kiến %{customdata[0]:,.0f} đơn<extra></extra>"))
+                fig2.add_vline(x=db["n0"] + pd.Timedelta(hours=12), line_color=MUTED, line_dash="dot")
+                fig2.add_annotation(x=db["n0"] + pd.Timedelta(days=1), y=1.02, yref="paper", xanchor="left",
+                                    showarrow=False, text="Dự báo", font=dict(size=11, color=MUTED))
+                dinh.append(g_db[["NV cần"]].to_numpy(dtype=float))
+            fig2.update_layout(height=380, barmode="group", title="Nhân viên đi giao và cần theo hàng về"
+                               + (" · kèm các ngày dự báo" if not g_db.empty else ""),
                                margin=dict(l=70, b=90), legend=dict(orientation="h", y=-0.3))
             fig2.update_yaxes(title_text="Nhân viên",
-                              range=[0, float(np.nanmax(g2[["NV đi giao", "NV cần"]].to_numpy(dtype=float))) * 1.25 or 1])
+                              range=[0, float(max(np.nanmax(x) for x in dinh)) * 1.25 or 1])
+            fig2.update_xaxes(tickformat="%d/%m")
             plot_chart(fig2, width="stretch")
             st.caption("Hàng về: Volume sheet GTC tổng · Đơn gán, GTC, NV đi giao: sheet Năng suất nhân viên · "
-                       "NV cần = hàng về ÷ hàng về mỗi NV (năng suất thực tế), làm tròn lên.")
+                       "NV cần = hàng về ÷ hàng về mỗi NV (định mức), làm tròn lên. Ngày dự báo: hàng về dự kiến = "
+                       "đơn nhập dự báo (tab Capacity nhập BC) + đơn GTB của ngày trước (phải gán giao lại); "
+                       "cột đỏ là thiếu người so với số NV đi giao ngày mới nhất, cột xanh là đủ.")
+            du_bao_mai(db_bc, db_nv)
 
     # ── Cảnh báo tuyến: chọn ngày xem bất kỳ ───────────────────────────────
     with t[T_TUYEN]:
