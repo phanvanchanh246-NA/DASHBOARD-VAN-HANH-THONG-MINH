@@ -1293,10 +1293,21 @@ def safe_load(key: str) -> pd.DataFrame:
 # Tên bưu cục chuẩn: norm(tên) -> cách viết xuất hiện nhiều nhất trên mọi sheet.
 # Sheet hay gõ lệch ('(QBI) Đông Thuận' thiếu dấu, '( QBI ) Đồng Thuận' thừa dấu cách),
 # nếu không gộp thì bộ lọc hiện hai mục cho cùng một bưu cục.
-_BC_CANON: dict[str, str] = {}
+@st.cache_resource
+def _bc_canon_store() -> dict:
+    """Giữ bảng tên bưu cục chuẩn giữa các lần chạy lại (app.py chạy lại từ đầu mỗi lần bấm)."""
+    return {"map": {}, "ver": None}
+
+
+_BC_CANON: dict[str, str] = _bc_canon_store()["map"]
 
 
 def build_bc_canon() -> None:
+    # chỉ dựng lại khi có sheet được tải bản mới (trước đây đếm lại tên bưu cục của mọi sheet ở MỖI lần bấm)
+    store = _bc_canon_store()
+    ver = tuple(sorted((k, v[0]) for k, v in list(_SHEET_CACHE.items()) if isinstance(v, tuple) and v))
+    if _BC_CANON and store["ver"] == ver:
+        return
     counts: dict[str, Counter] = {}
     for key in SHEET_LINKS:
         try:
@@ -1308,8 +1319,12 @@ def build_bc_canon() -> None:
         for name, n in df["Bưu Cục"].astype(str).str.strip().value_counts().items():
             if name and name.lower() != "nan":
                 counts.setdefault(norm(name), Counter())[name] += n
-    _BC_CANON.clear()
-    _BC_CANON.update({k: c.most_common(1)[0][0] for k, c in counts.items() if k})
+    moi = {k: c.most_common(1)[0][0] for k, c in counts.items() if k}
+    # cập nhật tại chỗ (không xóa trước) để người khác đang xem không gặp bảng rỗng giữa chừng
+    _BC_CANON.update(moi)
+    for k in [k for k in _BC_CANON if k not in moi]:
+        _BC_CANON.pop(k, None)
+    store["ver"] = ver
 
 
 def prefetch_sheets() -> None:
@@ -4678,7 +4693,24 @@ SHEET_LABELS = {
 }
 
 
+_KPI_MEMO: dict = {}
+
+
 def kpi_target(keys, fallback: float, exclude=(), bc="Tất cả", when=None) -> float:
+    """Như _kpi_target_tinh nhưng nhớ kết quả: mốc KPI chỉ phụ thuộc chỉ số, bưu cục và THÁNG xem, mà hàm được gọi
+    cho từng dòng số liệu ở vài biểu đồ / cảnh báo (trước đây chiếm hơn nửa thời gian mỗi lần trang chạy lại).
+    Bộ nhớ tự xóa khi sheet KPI có bản mới."""
+    w = pd.to_datetime(when if when is not None else REF_DATE)
+    k = (id(DF_KPI), repr(keys), float(fallback), tuple(exclude), str(bc), w.year, w.month)
+    if _KPI_MEMO.get("_df") != id(DF_KPI):
+        _KPI_MEMO.clear()
+        _KPI_MEMO["_df"] = id(DF_KPI)
+    if k not in _KPI_MEMO:
+        _KPI_MEMO[k] = _kpi_target_tinh(keys, fallback, exclude, bc, when)
+    return _KPI_MEMO[k]
+
+
+def _kpi_target_tinh(keys, fallback: float, exclude=(), bc="Tất cả", when=None) -> float:
     """Đọc mốc KPI từ sheet KPI (Tháng | Bưu cục | %GTC Tổng | %GTC TTS | %Trả hàng | Doanh thu).
     Lấy mốc của THÁNG ĐANG XEM (`when` = ngày cuối của bộ lọc), không phải tháng mới nhất: xem tháng 10
     thì phải so với mốc tháng 10. Tháng đó chưa có dòng nào thì dùng tháng gần nhất trước nó.
