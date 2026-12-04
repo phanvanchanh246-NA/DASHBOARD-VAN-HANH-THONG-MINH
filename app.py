@@ -527,6 +527,23 @@ h1, h2, h3, h4 {{
     transition: box-shadow .15s, transform .15s;
 }}
 
+/* ── Ô số liệu cùng hàng cao bằng nhau (màn hình rộng; điện thoại các ô xếp dòng nên để tự nhiên): cột chỉ chứa
+   ô số liệu (không có biểu đồ / bảng) thì mọi lớp bọc của Streamlit giãn hết chiều cao cột, ô lấp đầy phần còn lại. */
+@media (min-width: 641px) {{
+    [data-testid="stColumn"]:has(.metric-card):not(:has(.stPlotlyChart, [data-testid="stDataFrame"])) :is(
+        [data-testid="stVerticalBlock"], [data-testid="stLayoutWrapper"],
+        [data-testid="stElementContainer"]:has(.metric-card), [data-testid="stMarkdown"],
+        [data-testid="stMarkdown"] > div, [data-testid="stMarkdownContainer"]) {{
+        flex: 1 1 auto; display: flex; flex-direction: column;
+    }}
+    [data-testid="stColumn"]:has(.metric-card):not(:has(.stPlotlyChart, [data-testid="stDataFrame"])) > [data-testid="stVerticalBlock"] {{
+        height: 100%;
+    }}
+    [data-testid="stColumn"]:has(.metric-card):not(:has(.stPlotlyChart, [data-testid="stDataFrame"])) .metric-card {{
+        flex: 1 1 auto; height: auto;
+    }}
+}}
+
 /* ── Metric Card: nền trắng, đổ bóng, bo góc, viền trái xanh ────────── */
 .metric-card {{
     background: {BG};
