@@ -8064,52 +8064,9 @@ def event_page() -> None:
             "khoảng 19% mỗi người (lấy luôn số gán hôm nay: 23%).")
 
     # Tab đầu: Capacity (đơn nhập thực tế + dự báo) và nhân sự cần theo từng ngày; bỏ tab Đơn nhập riêng.
-    tabs_ev = ['Capacity - Nhân sự Cần', 'Cảnh báo tuyến', '%GTC nhân viên', 'Định mức nhân sự', 'Nhận định AI']
-    T_NGAY, T_TUYEN, T_NV, T_DINH, T_AI = range(5)
+    tabs_ev = ['Capacity - Nhân sự Cần', 'Cảnh báo tuyến', '%GTC nhân viên', 'Nhận định AI']
+    T_NGAY, T_TUYEN, T_NV, T_AI = range(4)
     t = st.tabs(tabs_ev, key="tabs_ev", default=goto_tab("van_hanh_event", tabs_ev))
-
-    # ── Định mức nhân sự (khối 1 tab Vận hành hằng ngày, 7 ngày gần nhất) ──────
-    with t[T_DINH]:
-        dm = theo_bc(ev.get("peak"))
-        section(ev.get("peak_tieu_de") or "Định mức nhân sự")
-        if dm is None or dm.empty:
-            note("Chưa đọc được bảng định mức nhân sự (khối 1 tab Vận hành hằng ngày).")
-        else:
-            col = lambda *k: next((c for c in dm.columns if all(x in norm(c) for x in k)), None)   # noqa: E731
-            c_giao, c_can, c_du = col("nv giao"), col("nv can"), col("thua")
-            c_tb, c_max, c_dm = col("hang ve tb"), col("hang ve cao nhat"), col("dinh muc")
-            nv_co = float(dm[c_giao].sum()) if c_giao else np.nan
-            can = float(dm[c_can].sum()) if c_can else np.nan
-            k1, k2, k3, k4 = st.columns(4)
-            for cot, (tt, v, sub, acc) in zip((k1, k2, k3, k4), (
-                    ("NV giao (người)", fmt_int(nv_co) if pd.notna(nv_co) else "—", "có đi giao trong 7 ngày qua", False),
-                    ("NV cần ngày cao nhất (người)", fmt_int(can) if pd.notna(can) else "—",
-                     "hàng về cao nhất 7 ngày ÷ định mức", False),
-                    ("Thừa / thiếu (người)", (f"{nv_co - can:+,.0f}".replace(",", ".")
-                                              if pd.notna(nv_co) and pd.notna(can) else "—"),
-                     ("thiếu người" if nv_co < can else "đủ người") if pd.notna(nv_co) and pd.notna(can) else "",
-                     pd.notna(nv_co) and pd.notna(can) and nv_co < can),
-                    ("Hàng về TB/ngày (đơn)", fmt_int(dm[c_tb].sum()) if c_tb else "—",
-                     f"cao nhất {fmt_int(dm[c_max].sum())}" if c_max else "", False))):
-                with cot:
-                    st.markdown(metric_card(tt, v, None, sub=sub, accent=acc, ky="7 ngày gần nhất"),
-                                unsafe_allow_html=True)
-            if c_giao and c_can:
-                fig = go.Figure()
-                fig.add_trace(go.Bar(x=dm["Bưu Cục"], y=dm[c_giao], name="NV giao (7 ngày qua)",
-                                     marker_color=PRIMARY_SOFT, text=dm[c_giao].map(fmt_int), textposition="outside",
-                                     cliponaxis=False))
-                fig.add_trace(go.Bar(x=dm["Bưu Cục"], y=dm[c_can], name="NV cần ngày cao nhất", marker_color=PRIMARY,
-                                     text=dm[c_can].map(fmt_int), textposition="outside", cliponaxis=False))
-                fig.update_layout(barmode="group", height=360, title="Nhân viên hiện có và cần cho ngày hàng về cao nhất")
-                fig.update_yaxes(title_text="Nhân viên",
-                                 range=[0, float(max(dm[c_giao].max(), dm[c_can].max())) * 1.3 or 1])
-                plot_chart(fig, ky="7 ngày gần nhất", width="stretch")
-            st.caption("Định mức hàng về/NV nhập tay trên sheet (ô chữ xanh); dashboard dùng đúng định mức này "
-                       "để tính NV cần ở tab Theo dõi từng ngày và ngưỡng tải ở tab Cảnh báo tuyến.")
-        if p:
-            with st.expander("Thông số", key="exp_ev_params"):
-                st.markdown("\n".join(f"- **{esc(k)}:** {esc(v)}" for k, v in p.items() if v))
 
     # ── Đơn nhập từng ngày (Capacity nhập BC) ────────────────────────────
     with t[T_NGAY]:
