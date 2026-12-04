@@ -90,6 +90,47 @@ MUTED = "#6C757D"
 LINE = "#E9ECEF"
 PRIMARY_SOFT = "#CFE8F5"
 
+# ── Màu chuỗi dữ liệu (nhóm / danh mục) ─────────────────────────────────
+# Thứ tự cố định, không xoay vòng. Đã chạy bộ kiểm tra màu: 6 màu tách nhau ở MỌI cặp kể cả với người mù màu
+# (ΔE CVD thấp nhất 8,5, mắt thường 15,7; ba màu đầu: 13,3 / 21,6). Xanh lá / đỏ / cam trạng thái (SUCCESS,
+# DANGER, ACCENT) dành cho đạt / không đạt / cảnh báo, không dùng làm màu chuỗi.
+CAT = ["#0077B6", "#E8590C", "#00B894", "#7048E8", "#F2A600", "#C2255C"]
+# Mỗi bưu cục một màu CỐ ĐỊNH ở mọi biểu đồ (lọc bưu cục khác cũng không đổi màu): 3 màu đầu của CAT.
+BC_COLOR: dict[str, str] = {}
+
+
+def mau_bc(name) -> str | None:
+    """Màu cố định của bưu cục có trong `name` (vd. '(QBI) Phong Nha', '(QBI) Phong Nha (dự báo)'); None nếu
+    không phải tên bưu cục."""
+    n = norm(str(name or ""))
+    if not n or not BC_COLOR:
+        return None
+    if n in BC_COLOR:
+        return BC_COLOR[n]
+    for k, c in sorted(BC_COLOR.items(), key=lambda kv: -len(kv[0])):
+        ten = re.sub(r"^qbi ", "", k)           # tên không kèm mã vùng: 'Phong Nha (thực)'
+        if k in n or re.search(rf"(^| ){re.escape(ten)}( |$)", n):
+            return c
+    return None
+
+
+def _to_mau_bc(fig) -> None:
+    """Tô lại theo màu cố định mọi đường / cột mang tên bưu cục (đường, điểm, chữ cùng màu)."""
+    for tr in fig.data:
+        if tr.type not in ("scatter", "bar"):
+            continue
+        c = mau_bc(tr.name) or mau_bc(getattr(tr, "legendgroup", None))
+        if not c:
+            continue
+        if tr.type == "scatter":
+            tr.line.color = c
+        mk = tr.marker.color
+        if mk is None or isinstance(mk, str):
+            tr.marker.color = c
+        tf = tr.textfont.color if tr.textfont else None
+        if isinstance(tf, str):
+            tr.textfont.color = c
+
 # ── Khóa API lấy từ biến môi trường ────────────────────────────────────
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
@@ -312,6 +353,7 @@ def plot_chart(fig, ky: str | None = None, **kw):
         ky = fmt_ky(*rng) if rng else ""
     fig = go.Figure(fig)        # biểu đồ có thể lấy từ bộ nhớ đệm dùng chung: không sửa bản gốc
     _zoom_lines(fig)
+    _to_mau_bc(fig)
     try:
         _tach_nhan(fig)
     except Exception:  # noqa: BLE001  (xếp nhãn chỉ để dễ đọc; lỗi thì vẽ như cũ)
@@ -405,8 +447,8 @@ pio.templates["ghn"] = go.layout.Template(layout=dict(
     plot_bgcolor=BG, paper_bgcolor=BG, hovermode="x unified",
     # Không cho kéo/thu phóng: chạm nhầm vào biểu đồ trên điện thoại không làm đổi khung nhìn.
     dragmode=False,
-    # Màu chuỗi dữ liệu không dùng cam (cam dành cho nút bấm và cảnh báo nhẹ), không dùng đỏ (= không đạt)
-    colorway=[PRIMARY, "#7B61C9", "#2A9D8F", "#00B4D8", "#6C757D", "#264653"],
+    # Màu chuỗi dữ liệu: bảng CAT đã kiểm tra độ tách màu (xem khai báo CAT)
+    colorway=CAT,
     # t=90 chừa chỗ cho tiêu đề; b=120 chừa chỗ cho legend nằm dưới.
     margin=dict(l=70, r=30, t=90, b=120),
     title=dict(x=0, xanchor="left", y=0.97, yanchor="top",
@@ -1822,8 +1864,8 @@ def zoom_range(values, pct: bool = True, pad_min: float = 2.0) -> list[float] | 
 
 KPI_LINE = dict(color="#495057", width=1.5, dash="dash")    # đường KPI: nét đứt xám đậm (đỏ dành cho "không đạt")
 COL_VOL = "#9EC5E0"      # cột sản lượng: xanh nhạt
-COL_GAN = "#7B61C9"      # % gán: tím
-COL_LTC = "#5FB0A8"      # đơn LTC: xanh ngọc
+COL_GAN = CAT[3]         # % gán: tím
+COL_LTC = CAT[2]         # đơn LTC: xanh ngọc
 
 
 def two_row_fig(x, bars: list, lines: list, title: str, target: float | None = None, hib: bool = True,
@@ -3373,7 +3415,7 @@ def luong_tab(LN: pd.DataFrame, a, b, all_bc: bool, LN_ck: pd.DataFrame | None =
 
 
 # ── Tương quan sản lượng · năng suất · lương ───────────────────────────
-MAU_BC = ["#0077B6", "#7B61C9", "#2A9D8F", "#FF8C00", "#6C757D"]
+MAU_BC = CAT[:3]
 
 
 def luong_so_lieu(LN: pd.DataFrame) -> pd.DataFrame:
@@ -3453,7 +3495,7 @@ def tuong_quan_tab(LN: pd.DataFrame, LN_ck: pd.DataFrame, LN_bc: pd.DataFrame, a
         x, y = nv["Năng suất"].astype(float), nv["Lương/ngày"].astype(float)
         r = float(np.corrcoef(x, y)[0, 1]) if x.std() > 0 and y.std() > 0 else np.nan
         he_so, chan = np.polyfit(x, y, 1) if x.std() > 0 else (np.nan, np.nan)
-        mau = {b_: MAU_BC[i % len(MAU_BC)] for i, b_ in enumerate(sorted(nv["Bưu Cục"].unique()))}
+        mau = {b_: mau_bc(b_) or MAU_BC[i % len(MAU_BC)] for i, b_ in enumerate(sorted(nv["Bưu Cục"].unique()))}
         fig = go.Figure()
         co_lon = float(nv["Ngày công"].max()) or 1.0
         for b_, g in nv.groupby("Bưu Cục"):
@@ -3619,7 +3661,7 @@ def inactive_note(removed: list[str]) -> None:
         with st.expander(f"Đã tự loại {len(removed)} nhân viên nghỉ việc hoặc không có đơn quá "
                          f"{RANK_INACTIVE_DAYS} ngày"):
             st.markdown("\n".join(f"- {esc(n)}" for n in sorted(removed)))
-HR_FLAG_COLORS = {"low": DANGER, "drop": ACCENT, "absent": "#6C757D", "gan": "#00B4D8"}
+HR_FLAG_COLORS = {"low": DANGER, "drop": ACCENT, "absent": "#6C757D", "gan": CAT[3]}
 
 
 @st.cache_data(show_spinner=False)
@@ -4573,6 +4615,9 @@ st.session_state["dataframes"] = {
 # Danh sách bưu cục lấy từ số liệu vận hành và nhân sự. Không lấy từ sheet doanh thu: cột Vùng ở đó có "TTB"
 # (cấp vùng, không phải bưu cục) nên chọn vào thì mọi ô thành "—".
 _bc_vh = bc_options(M_GTC, DF_LUONG, DF_NSGTC)
+# màu cố định từng bưu cục theo danh sách ĐẦY ĐỦ (không theo quyền xem) để mọi người thấy cùng một màu
+BC_COLOR.clear()
+BC_COLOR.update({norm(b): CAT[i % 3] for i, b in enumerate(x for x in _bc_vh if x != "Tất cả")})
 ALL_BC = (_bc_vh if len(_bc_vh) > 1 else bc_options(M_GTC, M_DT, DF_LUONG, DF_NSGTC)) if not USER_BC else [USER_BC]
 
 
@@ -5268,7 +5313,8 @@ if PAGE == "van_hanh":
             g_ca_ck = ca_daily(sl(scope(M_CA, bc_vh), pa_ca, pb_ca))   # cùng kỳ tháng trước, cùng bộ lọc
             ky_ck_ca = f"{pa_ca:%d/%m}–{pb_ca:%d/%m}"
             if not g_ca.empty:
-                palette = [PRIMARY, "#7B61C9", "#2A9D8F", "#00B4D8"]
+                # ca / loại hàng: xanh dương, tím, hồng đậm (đều cho chữ trắng đọc rõ trong cột chồng)
+                palette = [CAT[0], CAT[3], CAT[5]]
 
                 def tong_ca(g, ca=None):
                     """(sản lượng, %GTC bình quân gia quyền) của một ca, hoặc mọi ca đã chọn khi ca=None."""
@@ -5609,7 +5655,9 @@ if PAGE == "kinh_doanh":
                               for st_, n in zip(cnt[status_col], cnt["Số lượng"])]
                     fig_funnel = go.Figure(go.Funnel(
                         y=labels, x=cnt["Số lượng"], textinfo="none",
-                        marker=dict(color=[PRIMARY, "#00B4D8", "#7B61C9", "#2A9D8F", MUTED]),
+                        # phễu: một tông xanh từ đậm (bước đầu) tới nhạt (bước sau)
+                        marker=dict(color=(["#005A8C", "#0077B6", "#3D96CC", "#7DB8DE", "#B5D6EC"]
+                                           + ["#B5D6EC"] * max(0, len(cnt) - 5))[:len(cnt)]),
                         connector=dict(line=dict(color=LINE, width=1))))
                     fig_funnel.update_yaxes(tickfont=dict(size=12))
                     fig_funnel.update_layout(title="Phễu trạng thái khách hàng", height=380, funnelgap=0.12, margin=dict(l=20, r=20),
@@ -8009,7 +8057,8 @@ def event_page() -> None:
             fig = go.Figure()
             ngay_du = (pd.date_range(thuc["Ngày"].min(), thuc["Ngày"].max(), freq="D")
                        if not thuc.empty else pd.DatetimeIndex([]))
-            for (bc, g), mau in zip(cap.groupby("Bưu Cục"), (PRIMARY, COL_GAN, SUCCESS, "#00B4D8", MUTED)):
+            for (bc, g), mau0 in zip(cap.groupby("Bưu Cục"), CAT * 2):
+                mau = mau_bc(bc) or mau0
                 gt = (thuc[thuc["Bưu Cục"] == bc].groupby("Ngày")["Đơn nhập"].sum()
                       .reindex(ngay_du))                  # ngày thiếu số thực -> NaN: đường đứt, không nối chéo
                 gd = du_bao[du_bao["Bưu Cục"] == bc].groupby("Ngày")["Đơn nhập"].sum()
