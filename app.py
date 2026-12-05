@@ -1769,6 +1769,80 @@ def period_cards(df: pd.DataFrame, ref, unit="%", higher_is_better=True,
     return p
 
 
+def nguyen_nhan_gtc(bc: str, ngay) -> str:
+    """Khi %GTC tổng ngày `ngay` GIẢM so với ngày có số liệu liền trước: HTML liệt kê nguyên nhân —
+    sản lượng so với TB 7 ngày trước, ca / loại hàng và 3 nhân viên kéo %GTC xuống nhiều nhất.
+    Mức đóng góp (điểm %) = (%GTC hôm nay − mốc so sánh) × tỷ trọng đơn của ca / nhân viên đó trong ngày:
+    ca so với chính ca đó ngày trước; nhân viên so với %GTC TB 7 ngày trước của chính người đó.
+    Không giảm hoặc thiếu số liệu thì trả ""."""
+    ngay = pd.Timestamp(ngay).normalize()
+    g = scope(M_GTC, bc)
+    if g is None or g.empty:
+        return ""
+    ngays = sorted(g.loc[g["Ngày"] <= ngay, "Ngày"].unique())
+    if len(ngays) < 2 or pd.Timestamp(ngays[-1]) != ngay:
+        return ""
+    truoc = pd.Timestamp(ngays[-2])
+    d0, d1 = g[g["Ngày"] == ngay], g[g["Ngày"] == truoc]
+    r0, r1 = wavg(d0["Giá Trị"], d0["Trọng Số"]), wavg(d1["Giá Trị"], d1["Trọng Số"])
+    if not (r0 < r1):
+        return ""
+    dong = []
+    # 1. sản lượng so với TB 7 ngày có số liệu trước đó
+    tr7 = [pd.Timestamp(x) for x in ngays[-8:-1]]
+    vol0 = float(d0["Trọng Số"].sum())
+    vol7 = float(g[g["Ngày"].isin(tr7)].groupby("Ngày")["Trọng Số"].sum().mean()) if tr7 else 0.0
+    if vol7:
+        dong.append(f"Sản lượng <b>{fmt_int(vol0)}</b> đơn, <b>{(vol0 / vol7 - 1) * 100:+.0f}%</b> so với TB 7 ngày "
+                    f"trước ({fmt_int(vol7)} đơn/ngày)")
+    # 2. ca / loại hàng (sheet Sản lượng theo ca)
+    ca = scope(M_CA, bc)
+    if ca is not None and not ca.empty and "Chiều" in ca.columns:
+        def theo_ca(n):
+            x = ca[ca["Ngày"] == n].dropna(subset=["Giá Trị"])
+            x = x.assign(_p=x["Giá Trị"] * x["Trọng Số"]).groupby("Chiều").agg(p=("_p", "sum"), w=("Trọng Số", "sum"))
+            x = x[x["w"] > 0]
+            x["r"] = x["p"] / x["w"]
+            return x
+        c0, c1 = theo_ca(ngay), theo_ca(truoc)
+        if not c0.empty and not c1.empty:
+            c = c0.join(c1["r"].rename("r1"), how="inner")
+            c["dg"] = (c["r"] - c["r1"]) * c["w"] / c0["w"].sum()
+            c = c[c["dg"] < 0].sort_values("dg")
+            if not c.empty:
+                dong.append("Ca kéo xuống: " + "; ".join(
+                    f"<b>{esc(str(k))}</b> {r['r1']:.1f}% → {r['r']:.1f}% (<b>{r['dg']:+.2f}</b> điểm)"
+                    for k, r in c.head(3).iterrows()))
+    # 3. nhân viên (sheet Năng suất nhân viên): so với %GTC TB 7 ngày trước của chính người đó
+    hr = hr_daily(DF_NSGTC)
+    if not hr.empty:
+        if bc != "Tất cả":
+            hr = hr[hr["Bưu cục"].map(norm) == norm(bc)]
+        h0 = hr[(hr["Ngày"] == ngay) & (hr["Gán"] > 0)]
+        h7 = hr[(hr["Ngày"] < ngay) & (hr["Ngày"] >= ngay - pd.Timedelta(days=7)) & (hr["Gán"] > 0)]
+        if not h0.empty and not h7.empty:
+            base = h7.groupby("MaNV")[["Gán", "GTC"]].sum()
+            base = (base["GTC"] / base["Gán"] * 100).rename("r7")
+            x = h0.set_index("MaNV").join(base, how="inner")
+            x["r"] = x["GTC"] / x["Gán"] * 100
+            x["dg"] = (x["r"] - x["r7"]) * x["Gán"] / h0["Gán"].sum()
+            x = x[x["dg"] < 0].sort_values("dg")
+            if not x.empty:
+                dong.append("Nhân viên kéo xuống: " + "; ".join(
+                    f"<b>{esc(str(r['Nhân viên']).split(' · ')[-1])}</b>"
+                    + (f" ({esc(str(r['Bưu cục']).replace('(QBI) ', ''))})" if bc == "Tất cả" else "")
+                    + f" {r['r7']:.1f}% → {r['r']:.1f}% · {fmt_int(r['Gán'])} đơn gán (<b>{r['dg']:+.2f}</b> điểm)"
+                    for _, r in x.head(3).iterrows()))
+    if not dong:
+        return ""
+    return (f"<div class='ghn-alert'><span class='a-tag tag-warn'>VÌ SAO GIẢM</span>"
+            f"%GTC ngày {ngay:%d/%m} <b>{r0:.2f}%</b>, giảm <b>{r1 - r0:.2f}</b> điểm so với {truoc:%d/%m} "
+            f"({r1:.2f}%)." + "".join(f"<br>• {x}" for x in dong)
+            + "<br><span style='font-size:12px;color:#6C757D'>Điểm đóng góp = (%GTC hôm nay − mốc so sánh) × tỷ "
+              "trọng đơn trong ngày; ca so với chính ca đó ngày trước, nhân viên so với %GTC TB 7 ngày trước của "
+              "chính người đó (sheet Năng suất nhân viên).</span></div>")
+
+
 def html_table(headers: list[str], rows: list[list[str]], caption: str = "") -> str:
     th = "".join(f"<th>{esc(h)}</th>" for h in headers)
     body = ""
@@ -5443,6 +5517,9 @@ if PAGE == "van_hanh":
             # 2.1 GTC tổng
             section("Báo cáo GTC tổng")
             period_cards(scope(M_GTC, bc_vh), b_vh, "%", True, "wavg", "%GTC", target=t_gtc_vh)
+            _nn = nguyen_nhan_gtc(bc_vh, min(pd.Timestamp(b_vh), REF_DATE))
+            if _nn:
+                st.markdown(_nn, unsafe_allow_html=True)
             cA, cB = st.columns([1.6, 1])
             with cA:
                 combo_chart(cs(M_GTC), "Sản lượng, %GTC và % gán đơn theo ngày", "Sản lượng", "% GTC", t_gtc_vh,
@@ -8149,6 +8226,50 @@ def ev_du_bao(ev: dict, gtc_min: float) -> dict:
     return {"n0": n0, "bc": bc_df, "nv": nv, "nguon": nguon}
 
 
+def chuyen_don(nv: pd.DataFrame) -> list[str]:
+    """Gợi ý chuyển đơn ngày mai trong từng bưu cục: người quá tải (dự kiến gán > ngưỡng) chuyển phần vượt sang
+    người còn dư nhiều nhất; người nhận chỉ nhận tới 90% ngưỡng của mình. Trả các dòng HTML."""
+    out = []
+    if nv is None or nv.empty:
+        return out
+    ten = lambda r: esc(str(r["Nhân viên"]).split(" · ")[-1])   # noqa: E731
+    for bc, x in nv.groupby("Bưu Cục"):
+        x = x.dropna(subset=["Ngưỡng"])
+        qua = x[x["Dự kiến gán"] > x["Ngưỡng"]].assign(du=lambda d: d["Dự kiến gán"] - d["Ngưỡng"]) \
+            .sort_values("du", ascending=False)
+        if qua.empty:
+            continue
+        nhan = x[x["Dự kiến gán"] < x["Ngưỡng"] * 0.9].assign(con=lambda d: d["Ngưỡng"] * 0.9 - d["Dự kiến gán"]) \
+            .sort_values("con", ascending=False)
+        con = dict(zip(nhan.index, nhan["con"]))
+        da_nhan = {i: 0.0 for i in nhan.index}
+        dong = []
+        for _, q in qua.iterrows():
+            can = float(q["du"])
+            chuyen = []
+            for i in sorted(con, key=lambda k: -con[k]):
+                if can < 1:
+                    break
+                lay = min(can, con[i])
+                if lay < 1:
+                    continue
+                con[i] -= lay
+                da_nhan[i] += lay
+                can -= lay
+                r = nhan.loc[i]
+                chuyen.append(f"<b>~{fmt_int(round(lay))}</b> đơn sang <b>{ten(r)}</b> "
+                              f"({fmt_int(r['Dự kiến gán'])} → {fmt_int(r['Dự kiến gán'] + da_nhan[i])}/{fmt_int(r['Ngưỡng'])})")
+            txt = (f"<b>{ten(q)}</b> dự kiến {fmt_int(q['Dự kiến gán'])}/{fmt_int(q['Ngưỡng'])} đơn, vượt "
+                   f"<b>{fmt_int(q['du'])}</b>: " + ("chuyển " + ", ".join(chuyen) if chuyen else "không còn người dư tải"))
+            if can >= 1:
+                txt += f" · còn <b>~{fmt_int(round(can))}</b> đơn chưa có người nhận (cần thêm người hoặc chuyến 3)"
+            dong.append(txt)
+        out.append(f"<div class='ghn-alert danger'><span class='a-tag tag-danger'>CHUYỂN ĐƠN</span>"
+                   f"<b>{esc(str(bc).replace('(QBI) ', ''))}</b> · {len(qua)} người dự kiến quá tải"
+                   + "".join(f"<br>• {d}" for d in dong) + "</div>")
+    return out
+
+
 def event_page() -> None:
     ev = event_data()
     if ev["loi"]:
@@ -8211,6 +8332,14 @@ def event_page() -> None:
                 st.markdown(metric_card(tt, v, None, sub=sub, accent=acc, ky=ky_mai), unsafe_allow_html=True)
         if nvf.empty:
             return
+        # ── Danh sách hành động: chuyển đơn từ người quá tải sang người còn dư trong cùng bưu cục ──
+        st.markdown(f"<div class='card-group'>Việc cần làm cho ngày {d1:%d/%m}</div>", unsafe_allow_html=True)
+        ds_viec = chuyen_don(nvf)
+        if not ds_viec:
+            st.markdown("<div class='ghn-alert ok'><span class='a-tag tag-ok'>ỔN</span>Không có nhân viên nào dự kiến "
+                        "quá tải ngày mai.</div>", unsafe_allow_html=True)
+        for v in ds_viec:
+            st.markdown(v, unsafe_allow_html=True)
         g = nvf.sort_values("Tải so với ngưỡng", na_position="first")
         mau_cb = {"Quá tải": DANGER, "Sát ngưỡng": ACCENT, "Còn dư tải": SUCCESS}
         mau = [next((m for k, m in mau_cb.items() if c.startswith(k)), PRIMARY) for c in g["Cảnh báo"]]
@@ -8243,16 +8372,20 @@ def event_page() -> None:
                           margin=dict(l=10, r=30, t=70, b=60))
         fig.update_xaxes(range=[0, x_max * 1.55 or 1], title_text="Đơn")
         fig.update_yaxes(automargin=True, tickfont=dict(size=11))
-        plot_chart(fig, ky=ky_mai, width="stretch")
+        with st.expander(f"Biểu đồ đơn gán dự kiến từng nhân viên ({len(g)} người)", key="exp_ev_bd_nv"):
+            plot_chart(fig, ky=ky_mai, width="stretch")
         nguon = sorted({v for k, v in db["nguon"].items() if k in set(mai["Bưu Cục"])})
-        st.caption(
+        with st.expander("Cách tính dự báo ngày mai", key="exp_ev_cach_tinh"):
+            st.markdown(
             "Nhãn: đơn gán dự kiến/ngưỡng tải · cảnh báo (* là %GTC 7 ngày dưới mức tối thiểu); chạm vào cột để "
             "xem chi tiết. Dự kiến gán của một nhân viên = đơn GTB hôm nay của chính người đó (gán giao lại trên tuyến) + phần đơn "
             "nhập mới của bưu cục chia theo tỷ trọng đơn gán 7 ngày gần nhất của người đó. Ngưỡng tải = đơn gán cao "
             f"nhất 30 ngày qua mà vẫn đạt %GTC ≥ {kpi_txt(gtc_min)}% (chưa có thì lấy định mức bưu cục). "
             "Quá tải: vượt ngưỡng · Sát ngưỡng: từ 90% · Còn dư tải: dưới 60% khi bưu cục có người quá tải, nhận đơn "
             "chuyển sang. Đơn nhập ngày mai: " + ("; ".join(nguon) or "—") + ". Thử trên 40 ngày gần nhất: sai số TB "
-            "khoảng 19% mỗi người (lấy luôn số gán hôm nay: 23%).")
+            "khoảng 19% mỗi người (lấy luôn số gán hôm nay: 23%). Gợi ý chuyển đơn: người quá tải chuyển phần vượt "
+            "ngưỡng sang người cùng bưu cục còn dư nhiều nhất, người nhận được nhận tới 90% ngưỡng của mình "
+            "(không thành sát ngưỡng).")
 
     # Tab đầu: Capacity (đơn nhập thực tế + dự báo) và nhân sự cần theo từng ngày; bỏ tab Đơn nhập riêng.
     tabs_ev = ['Capacity - Nhân sự Cần', 'Nhận định AI']
@@ -8261,6 +8394,7 @@ def event_page() -> None:
 
     # ── Đơn nhập từng ngày (Capacity nhập BC) ────────────────────────────
     with t[T_NGAY]:
+        du_bao_mai(db_bc, db_nv)          # việc cần làm cho ngày mai đứng đầu trang
         cap = theo_bc(ev.get("capacity"))
         section(f"Capacity — đơn nhập bưu cục theo ngày, thực tế và dự báo · từ {a_ev:%d/%m/%Y}")
         if cap is None or cap.empty:
@@ -8342,8 +8476,8 @@ def event_page() -> None:
                      False),
                     ("%GTC", f"{tong['GTC'] / tong['Đơn gán'] * 100:,.2f}%" if tong["Đơn gán"] else "—",
                      f"{fmt_int(tong['GTC'])} đơn GTC", False),
-                    ("Lượt cảnh báo", f"{len(co_cb)}/{len(ngay_df)}",
-                     f"ngày {pd.Timestamp(n_moi):%d/%m}: " + (", ".join(
+                    ("Lượt cảnh báo (ngày × bưu cục)", f"{len(co_cb)}/{len(ngay_df)}",
+                     f"{len(co_cb)} trên {len(ngay_df)} lượt có cảnh báo · ngày {pd.Timestamp(n_moi):%d/%m}: " + (", ".join(
                          f"{b.replace('(QBI) ', '')} {c}" for b, c in zip(moi["Bưu Cục"], moi["Cảnh báo"]) if c != "Ổn")
                          or "không có cảnh báo"), False))):
                 with col:
@@ -8398,11 +8532,13 @@ def event_page() -> None:
                               range=[0, float(max(np.nanmax(x) for x in dinh)) * 1.25 or 1])
             fig2.update_xaxes(tickformat="%d/%m")
             plot_chart(fig2, width="stretch")
-            st.caption("Hàng về: Volume sheet GTC tổng · Đơn gán, GTC, NV đi giao: sheet Năng suất nhân viên · "
-                       "NV cần = hàng về ÷ hàng về mỗi NV (định mức), làm tròn lên. Ngày dự báo: hàng về dự kiến = "
-                       "đơn nhập dự báo (tab Capacity nhập BC) + đơn GTB của ngày trước (phải gán giao lại); "
-                       "cột đỏ là thiếu người so với số NV đi giao ngày mới nhất, cột xanh là đủ.")
-            du_bao_mai(db_bc, db_nv)
+            with st.expander("Cách tính nhân sự cần", key="exp_ev_ns_can"):
+                st.markdown("Hàng về: Volume sheet GTC tổng · Đơn gán, GTC, NV đi giao: sheet Năng suất nhân viên · "
+                            "NV cần = hàng về ÷ hàng về mỗi NV (định mức), làm tròn lên. Ngày dự báo: hàng về dự kiến = "
+                            "đơn nhập dự báo (tab Capacity nhập BC) + đơn GTB của ngày trước (phải gán giao lại); "
+                            "cột đỏ là thiếu người so với số NV đi giao ngày mới nhất, cột xanh là đủ. Lượt cảnh báo: "
+                            "mỗi ngày × mỗi bưu cục là một lượt; có cảnh báo khi thiếu NV so với NV cần hoặc %GTC dưới "
+                            f"{kpi_txt(gtc_min)}%.")
 
     # ── Nhận định AI ──────────────────────────────────────────────────────
     with t[T_AI]:
