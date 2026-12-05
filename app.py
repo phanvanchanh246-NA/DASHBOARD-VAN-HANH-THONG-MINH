@@ -6623,26 +6623,8 @@ if PAGE == "kpi":
         t_opr = kpi_target([["opr"]], 100.0, bc=bc_kpi, when=b_kpi)
 
         if DF_KPI.empty or DF_KPI.select_dtypes("number").notna().sum().sum() == 0:
-            st.warning("Sheet KPI chưa có số liệu. Đang dùng KPI tạm — bạn chỉnh ở dưới, "
-                       "hoặc điền vào sheet KPI là dashboard tự nhận.", icon="⚠️")
-
-        with st.expander("Chỉnh KPI thủ công"):
-            x1, x2, x3, x4, x5 = st.columns(5)
-            with x1:
-                t_gtc = st.number_input("%GTC tổng tối thiểu", 0.0, 100.0, float(t_gtc), 0.5,
-                                        key=f"kpi_gtc_{bc_kpi}_{b_kpi:%Y%m}")
-            with x2:
-                t_tts = st.number_input("%GTC TTS tối thiểu", 0.0, 100.0, float(t_tts), 0.5,
-                                        key=f"kpi_tts_{bc_kpi}_{b_kpi:%Y%m}")
-            with x3:
-                t_tra = st.number_input("%Trả hàng tối đa", 0.0, 100.0, float(t_tra), 0.5,
-                                        key=f"kpi_tra_{bc_kpi}_{b_kpi:%Y%m}")
-            with x4:
-                t_odr = st.number_input("ODR TTS tối thiểu", 0.0, 100.0, float(t_odr), 0.5,
-                                        key=f"kpi_odr_{bc_kpi}_{b_kpi:%Y%m}")
-            with x5:
-                t_opr = st.number_input("OPR TTS tối thiểu", 0.0, 100.0, float(t_opr), 0.5,
-                                        key=f"kpi_opr_{bc_kpi}_{b_kpi:%Y%m}")
+            st.warning("Sheet KPI chưa có số liệu, đang dùng KPI mặc định. Điền KPI vào sheet KPI là dashboard "
+                       "tự nhận.", icon="⚠️")
 
         def agg_kpi(frame):
             """Khoảng không có dòng số liệu nào thì trả None (hiện "—"), không tính thành 0%."""
