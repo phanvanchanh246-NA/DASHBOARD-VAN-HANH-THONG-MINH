@@ -645,6 +645,42 @@ h1, h2, h3, h4 {{
 .metric-card.bad {{ border-left-color: {DANGER}; }}
 .metric-card.accent {{ border-left-color: {PRIMARY}; background: #F5FAFD; }}
 
+/* ── Bảng điểm bưu cục (Tổng quan) ─────────────────────────────────── */
+[class*="st-key-sc_row_"] [data-testid="stHorizontalBlock"], .st-key-sc_head [data-testid="stHorizontalBlock"] {{
+    gap: 6px !important; flex-wrap: nowrap !important; }}
+[class*="st-key-sc_row_"] [data-testid="stColumn"], .st-key-sc_head [data-testid="stColumn"] {{
+    min-width: 0 !important; }}
+[class*="st-key-sc_row_"] {{ margin-bottom: 2px; }}
+.sc-h {{ font-size: calc(11.5px * var(--fs)); font-weight: 800; color: {MUTED}; text-transform: uppercase;
+         letter-spacing: .02em; line-height: 1.2; padding: 0 2px 2px; }}
+.sc-bc {{ height: 100%; min-height: 62px; display: flex; flex-direction: column; justify-content: center;
+          padding: 6px 8px; border-radius: 8px; background: #F5FAFD; border-left: 5px solid {PRIMARY}; }}
+.sc-bc b {{ font-size: calc(15px * var(--fs)); color: {TEXT}; line-height: 1.2; }}
+.sc-bc span {{ font-size: calc(12px * var(--fs)); color: {MUTED}; font-weight: 700; }}
+.sc-cell {{ min-height: 62px; padding: 6px 8px; border-radius: 8px; background: {BG};
+            box-shadow: 0 1px 4px rgba(0,0,0,0.10); border-top: 4px solid #CED4DA; }}
+.sc-cell.dat {{ border-top-color: {SUCCESS}; }}
+.sc-cell.sat {{ border-top-color: {ACCENT}; background: #FFF8EF; }}
+.sc-cell.do {{ border-top-color: {DANGER}; background: #FDF0F1; }}
+.sc-cell .sc-l {{ display: none; font-size: calc(10.5px * var(--fs)); font-weight: 800; color: {MUTED};
+                  text-transform: uppercase; line-height: 1.15; }}
+.sc-cell .sc-v {{ font-size: calc(17px * var(--fs)); font-weight: 800; color: {TEXT}; line-height: 1.25;
+                  white-space: nowrap; }}
+.sc-cell.dat .sc-v {{ color: {SUCCESS}; }}
+.sc-cell.sat .sc-v {{ color: #B86200; }}
+.sc-cell.do .sc-v {{ color: {DANGER}; }}
+.sc-cell .sc-s {{ font-size: calc(11px * var(--fs)); color: {MUTED}; font-weight: 600; line-height: 1.2; }}
+[class*="st-key-lnk_sc_"]:hover .sc-cell {{ box-shadow: 0 4px 12px rgba(0,119,182,0.25); }}
+@media (max-width: 1100px) {{
+    .st-key-sc_head {{ display: none; }}
+    .sc-cell .sc-l {{ display: block; }}
+    [class*="st-key-sc_row_"] [data-testid="stHorizontalBlock"] {{ flex-wrap: wrap !important; }}
+    [class*="st-key-sc_row_"] [data-testid="stColumn"] {{ flex: 0 0 calc(33.33% - 4px) !important; }}
+    [class*="st-key-sc_row_"] [data-testid="stColumn"]:first-child {{ flex: 0 0 100% !important; }}
+    .sc-bc {{ min-height: 0; flex-direction: row; gap: 10px; align-items: baseline; }}
+    [class*="st-key-sc_row_"] {{ margin-bottom: 14px; }}
+}}
+
 /* ── Thanh Tabs: tab đang chọn viền dưới cam, chữ in đậm ───────────── */
 .stTabs [data-baseweb="tab-list"] {{
     gap: 6px; border-bottom: 2px solid {LINE};
@@ -1668,7 +1704,8 @@ def spark_by_day(s: pd.Series):
     return list(zip(s.index, s.values))
 
 
-_BC_KEY_OF_PAGE = {"van_hanh": "bc_vh", "kinh_doanh": "bc_kd"}
+_BC_KEY_OF_PAGE = {"van_hanh": "bc_vh", "kinh_doanh": "bc_kd", "kpi": "bc_kpi", "van_hanh_event": "bc_ev",
+                   "nang_suat": "bc_ns", "kiem_soat_hang": "bc_ksh"}
 
 
 def _goto(page: str, tab: str | None, bc: str | None) -> None:
@@ -4923,6 +4960,8 @@ if PAGE == "tong_quan":
             vol_frame["Giá Trị"] = vol_frame["Trọng Số"]
         p_vol = get_period_data(vol_frame, REF_DATE, "sum")
 
+        # Bảng điểm bưu cục (điền ở cuối file vì cần các hàm thâm niên / dự báo khai báo phía sau)
+        _sc_box = st.container(key="ov_scorecard")
         # key cố định: đổi bộ lọc làm trang vẽ thêm/bớt dòng phía trên thì vẫn giữ tab đang xem
         _sub_tab1 = st.tabs(['Tổng hợp', 'Bưu cục diện đỏ', 'Diễn biến 30 ngày', 'Nhận định AI'],
                             key="tabs_ov")
@@ -8464,4 +8503,139 @@ st.markdown(
     f"text-align:center;color:{MUTED};font-size: calc(15.25px * var(--fs));font-weight:600;'>"
     f"TRUNG TÂM VẬN HÀNH - KINH DOANH — GHN &nbsp;·&nbsp; Designed by AM Phan Van Chanh</div>",
     unsafe_allow_html=True)
+# ── Bảng điểm bưu cục (trang Tổng quan) ───────────────────────────────────
+SC_MAU = {"dat": SUCCESS, "sat": ACCENT, "do": DANGER, "": MUTED}
+
+
+def bc_scorecard_data(bcs: list[str]) -> pd.DataFrame:
+    """Mỗi bưu cục × mỗi chỉ số ngày N-1 (REF_DATE): giá trị, KPI RIÊNG của bưu cục, mức đạt / sát / đỏ.
+    Sát ngưỡng = thiếu trong 1 điểm % (thâm niên: thiếu 1 người; quá tải: 1–2 người)."""
+    rows = []
+    ev = event_data()
+    gtc_min = parse_num(ev.get("params", {}).get("%GTC tối thiểu", "70%")) or 70.0
+    db_nv = ev_du_bao(ev, gtc_min)["nv"]
+    d1 = REF_DATE.replace(day=1)
+    tn = tham_nien_staff(DF_LUONG_NGAY, d1, REF_DATE)
+    kpi_ct = {norm(r["Bưu Cục"]): r for _, r in kpi_cty_bang(REF_DATE.month).iterrows()}
+    for b in bcs:
+        def ngay(frame, how="wavg"):
+            p = get_period_data(scope(frame, b), REF_DATE, how)
+            return (float(p["n"]) if p.get("has_n") else np.nan)
+        vol = scope(M_GTC, b)
+        vol = vol.assign(**{"Giá Trị": vol["Trọng Số"]}) if not vol.empty else vol
+        dt = scope(M_DT, b)
+        p_dt = get_period_data(dt, REF_DATE, "sum") if not dt.empty else {}
+        t_dt = kpi_target([["doanh thu"]], 0.0, bc=b) or None
+        tn_b = tn[tn["Bưu Cục"].map(norm) == norm(b)] if not tn.empty else tn
+        qua = (int((db_nv["Bưu Cục"].map(norm) == norm(b))[db_nv["Cảnh báo"].str.startswith("Quá tải")].sum())
+               if not db_nv.empty else np.nan)
+        k_tn = kpi_ct.get(norm(b), {}).get("tham_nien", np.nan)
+        cs = [
+            # (khóa, tên cột, giá trị, KPI, cao là tốt, đơn vị, trang, tab)
+            ("vol", "Sản lượng", ngay(vol, "sum"), None, True, "đơn", "van_hanh", "GTC tổng"),
+            ("gan", "%Gán", ngay(M_GAN), None, True, "%", "van_hanh", "GTC tổng"),
+            ("gtc", "%GTC", ngay(M_GTC), kpi_target([["kpi", "gtc"], ["% gtc"], ["gtc"]], 70.0,
+                                                     exclude=["tts", "tiktok"], bc=b), True, "%", "van_hanh", "GTC tổng"),
+            ("tra", "Trả hàng", ngay(M_TRA), kpi_target([["tra hang"], ["tra"]], 5.0, bc=b), False, "%",
+             "van_hanh", "Trả hàng & GTB"),
+            ("gtb", "GTB", ngay(M_GTB), kpi_target([["gtb"]], 0.0, bc=b) or None, True, "%",
+             "van_hanh", "Trả hàng & GTB"),
+            ("tts", "GTC TTS", ngay(M_TTS), kpi_target([["gtc tts"], ["tts"], ["tiktok"]], 80.0, bc=b), True, "%",
+             "van_hanh", "TikTok Shop"),
+            ("odr", "ODR", ngay(M_ODR), kpi_target([["odr"]], 98.0, bc=b), True, "%", "van_hanh", "TikTok Shop"),
+            ("opr", "OPR", ngay(M_OPR), kpi_target([["opr"]], 100.0, bc=b), True, "%", "van_hanh", "TikTok Shop"),
+            ("dt", "Doanh thu tháng", (p_dt.get("m") / t_dt * 100) if p_dt.get("has_m") and t_dt else np.nan,
+             100.0 if t_dt else None, True, "% mục tiêu", "kinh_doanh", "Doanh thu"),
+            ("tn", "NV thâm niên", float(tn_b["Trên 3 tháng"].sum()) if len(tn_b) else np.nan,
+             None if pd.isna(k_tn) else float(k_tn), True, "người", "kpi", "KPI công ty"),
+            ("qt", "NV quá tải mai", float(qua) if pd.notna(qua) else np.nan, 0.0, False, "người",
+             "van_hanh_event", "Capacity - Nhân sự Cần"),
+        ]
+        for k, ten, v, kpi, hib, dv, page, tab in cs:
+            muc = ""
+            if pd.notna(v) and kpi is not None and not pd.isna(kpi):
+                gap = (v - kpi) if hib else (kpi - v)
+                if k == "qt":
+                    muc = "dat" if v == 0 else ("sat" if v <= 2 else "do")
+                elif k == "tn":
+                    muc = "dat" if gap >= 0 else ("sat" if gap >= -1 else "do")
+                else:
+                    muc = "dat" if gap >= 0 else ("sat" if gap >= -1 else "do")
+            rows.append({"Bưu Cục": b, "k": k, "Chỉ số": ten, "v": v, "kpi": kpi, "hib": hib, "dv": dv,
+                         "muc": muc, "page": page, "tab": tab})
+    return pd.DataFrame(rows)
+
+
+def bc_scorecard(bcs: list[str]) -> None:
+    """Bảng điểm: hàng = bưu cục (nhiều chỉ số đỏ nhất lên đầu), cột = chỉ số; mỗi ô bấm được."""
+    if not bcs:
+        return
+    d = bc_scorecard_data(bcs)
+    if d.empty:
+        return
+    # bỏ cột không bưu cục nào có số (vd. doanh thu chỉ có ở cấp vùng)
+    co = d.groupby("k")["v"].apply(lambda x: x.notna().any())
+    d = d[d["k"].map(co)]
+    cot = list(dict.fromkeys(d["k"]))
+    ten_cot = dict(zip(d["k"], d["Chỉ số"]))
+    dem = d.groupby("Bưu Cục")["muc"].agg(do=lambda x: (x == "do").sum(), sat=lambda x: (x == "sat").sum(),
+                                          dat=lambda x: (x == "dat").sum(), co=lambda x: (x != "").sum())
+    thu_tu = dem.sort_values(["do", "sat"], ascending=False).index.tolist()
+    section(f"Bảng điểm bưu cục · ngày {REF_DATE:%d/%m/%Y}")
+
+    def fmt(r) -> tuple[str, str]:
+        v, kpi = r["v"], r["kpi"]
+        if pd.isna(v):
+            return NO_DATA, "chưa có số"
+        val = (fmt_int(v) if r["dv"] in ("đơn", "người") else f"{v:,.1f}%" if r["k"] == "dt" else f"{v:,.2f}%")
+        if kpi is None or pd.isna(kpi):
+            return val, "không có KPI"
+        gap = v - kpi
+        if r["k"] == "qt":
+            return val, "không ai quá tải" if v == 0 else "cần chuyển bớt đơn"
+        if r["k"] == "dt":
+            return val, "của mục tiêu tháng"
+        tot = gap >= 0 if r["hib"] else gap <= 0
+        chu = ("vượt" if tot else "thiếu") if r["hib"] else ("thấp hơn" if tot else "vượt")
+        if r["dv"] == "người":
+            return val, f"KPI {fmt_int(kpi)} · " + ("đạt" if gap == 0 else f"{chu} {fmt_int(abs(gap))}")
+        return val, f"KPI {'≥' if r['hib'] else '≤'} {kpi_txt(kpi)}% · " + ("đạt" if gap == 0 else f"{chu} {abs(gap):,.2f}")
+    w = [1.25] + [1] * len(cot) + [0.75]
+    with st.container(key="sc_head"):
+        for c, txt in zip(st.columns(w), ["Bưu cục"] + [ten_cot[k] for k in cot] + ["Chỉ số đỏ"]):
+            with c:
+                st.markdown(f"<div class='sc-h'>{esc(txt)}</div>", unsafe_allow_html=True)
+    for b in thu_tu:
+        x = d[d["Bưu Cục"] == b].set_index("k", drop=False)
+        dm = dem.loc[b]
+        with st.container(key=f"sc_row_{norm(b).replace(' ', '_')}"):
+            cols = st.columns(w)
+            with cols[0]:
+                st.markdown(f"<div class='sc-bc'><b>{esc(str(b).replace('(QBI) ', ''))}</b>"
+                            f"<span>{int(dm['dat'])}/{int(dm['co'])} đạt</span></div>", unsafe_allow_html=True)
+            for c, k in zip(cols[1:-1], cot):
+                r = x.loc[k]
+                val, sub = fmt(r)
+                html = (f"<div class='sc-cell {r['muc']}'><div class='sc-l'>{esc(ten_cot[k])}</div>"
+                        f"<div class='sc-v'>{esc(val)}</div><div class='sc-s'>{esc(sub)}</div></div>")
+                with c:
+                    link_box(html, f"sc_{norm(b).replace(' ', '_')}_{k}", r["page"], r["tab"], b)
+            with cols[-1]:
+                n_do = int(dm["do"])
+                st.markdown(f"<div class='sc-cell {'do' if n_do else 'dat'} sc-dem'><div class='sc-l'>Chỉ số đỏ</div>"
+                            f"<div class='sc-v'>{n_do}</div><div class='sc-s'>{int(dm['sat'])} sát ngưỡng</div></div>",
+                            unsafe_allow_html=True)
+    st.caption(f"Mỗi ô so với KPI RIÊNG của bưu cục đó (sheet KPI; thâm niên theo KPI công ty). Xanh: đạt · cam: "
+               f"thiếu trong 1 điểm (thâm niên: thiếu 1 người; quá tải: 1–2 người) · đỏ: không đạt · xám: không có "
+               f"KPI. Bưu cục nhiều chỉ số đỏ nhất xếp trên. Bấm vào ô để xem chi tiết bưu cục đó. Số liệu ngày "
+               f"{REF_DATE:%d/%m/%Y}; thâm niên tính từ đầu tháng; quá tải là dự báo ngày mai.")
+
+
+if PAGE == "tong_quan":
+    with _sc_box:
+        try:
+            bc_scorecard([x for x in ALL_BC if x != "Tất cả"])
+        except Exception as exc:  # noqa: BLE001  (bảng điểm lỗi thì không làm hỏng cả trang)
+            note(f"Chưa dựng được bảng điểm bưu cục: {type(exc).__name__}: {exc}")
+
 _man_cho.empty()      # trang đã vẽ xong: bỏ màn chờ logo
