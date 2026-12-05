@@ -7831,6 +7831,27 @@ def kiem_soat_page() -> None:
                       uniformtext_minsize=8, legend=dict(orientation="h", y=-0.25), margin=dict(l=70, r=30, b=100))
     plot_chart(fig, width="stretch")
 
+    # Phân bổ theo bưu cục: lượt ghi, số mã đơn, đơn ghi từ 2 ngày trở lên
+    if dk["Bưu Cục"].nunique() > 1:
+        so_ngay_bc = dk_all.groupby(["Bưu Cục", "Mã đơn"])["Ngày"].nunique().reset_index()
+        pb = (dk.groupby("Bưu Cục").agg(n=("Mã đơn", "size"), ma=("Mã đơn", "nunique"), lk=("_lk", "sum"))
+              .join(so_ngay_bc[so_ngay_bc["Ngày"] >= 2].groupby("Bưu Cục").size().rename("lap"))
+              .fillna({"lap": 0}).reset_index().sort_values("n"))
+        fig_bc = go.Figure()
+        fig_bc.add_trace(go.Bar(x=pb["n"], y=pb["Bưu Cục"], orientation="h", name="Lượt ghi",
+                                marker_color=[mau_bc(b) or PRIMARY for b in pb["Bưu Cục"]],
+                                text=[f"{fmt_int(n)} lượt · {fmt_int(m)} mã · {fmt_int(l)} đơn từ 2 ngày"
+                                      for n, m, l in zip(pb["n"], pb["ma"], pb["lap"])],
+                                textposition="outside", cliponaxis=False,
+                                hovertemplate="%{y}<br>%{x:,.0f} lượt ghi<extra></extra>"))
+        fig_bc.update_xaxes(range=[0, float(pb["n"].max()) * 1.9 or 1])
+        fig_bc.update_layout(title="Phân bổ đơn kiểm soát theo bưu cục", showlegend=False,
+                             height=max(240, 60 * len(pb) + 150), margin=dict(l=10, r=30, t=80, b=40))
+        plot_chart(fig_bc, ky=ky, width="stretch")
+    else:
+        st.caption(f"Sheet kiểm soát hàng hiện chỉ ghi cho {esc(str(dk['Bưu Cục'].iloc[0]))}; "
+                   "khi có thêm bưu cục, trang tự hiện phân bổ theo bưu cục.")
+
     nv = (dk.groupby("Nhân viên").agg(n=("Mã đơn", "size"), lk=("_lk", "sum"), ma=("Mã đơn", "nunique"))
             .reset_index().sort_values("n"))
     ten_hien = nv["Nhân viên"].map(esc)      # tên lấy từ sheet: không cho Plotly hiểu thẻ HTML
@@ -7858,13 +7879,28 @@ def kiem_soat_page() -> None:
     else:
         x = dk_all[dk_all["Mã đơn"].isin(lap.index)].sort_values(["Ngày", "_i"])
         tt_cuoi = x[x["Trạng thái"] != ""].groupby("Mã đơn")["Trạng thái"].last()
-        bl = (x.groupby("Mã đơn").agg(**{"Số ngày": ("Ngày", "nunique"), "Ngày đầu": ("Ngày", "min"),
+        bl = (x.groupby("Mã đơn").agg(**{"Bưu Cục": ("Bưu Cục", "last"),
+                                          "Số ngày": ("Ngày", "nunique"), "Ngày đầu": ("Ngày", "min"),
                                           "Ngày cuối": ("Ngày", "max"),
                                           "Nhân viên": ("Người ghi", lambda s: ", ".join(
                                               dict.fromkeys(y for v in s for y in v.split(", ") if y)))})
                 .assign(**{"Trạng thái": lambda t: t.index.map(tt_cuoi).fillna("")})
                 .sort_values(["Số ngày", "Ngày cuối"], ascending=[False, False]).reset_index())
-        st.dataframe(bl, hide_index=True, width="stretch", height=cao(len(bl), 420),
+        bl = bl.rename(columns={"Nhân viên": "Nhân viên ghi (phụ trách)"})
+        bl["Bưu Cục"] = bl["Bưu Cục"].astype(str).str.replace("(QBI) ", "", regex=False)
+
+        def to_mau(v):
+            """2 ngày vàng · 3 ngày cam · từ 4 ngày đỏ (nền nhạt, chữ đậm)."""
+            return ("background-color:#FDECEE;color:#B02A37;font-weight:800" if v >= 4 else
+                    "background-color:#FFE8CC;color:#B86200;font-weight:800" if v == 3 else
+                    "background-color:#FFF8DB;color:#8A6D00;font-weight:700")
+        st.markdown("<div style='font-size:13px;color:#6C757D;margin-bottom:4px'>Cột <b>Số ngày</b>: "
+                    "<span style='background:#FFF8DB;padding:1px 6px;border-radius:4px'>2 ngày</span> "
+                    "<span style='background:#FFE8CC;padding:1px 6px;border-radius:4px'>3 ngày</span> "
+                    "<span style='background:#FDECEE;padding:1px 6px;border-radius:4px'>từ 4 ngày</span> — tồn càng "
+                    "lâu càng cần xử lý dứt điểm.</div>", unsafe_allow_html=True)
+        st.dataframe(bl.style.map(to_mau, subset=["Số ngày"]), hide_index=True, width="stretch",
+                     height=cao(len(bl), 420),
                      column_config={"Mã đơn": st.column_config.TextColumn(pinned=True),
                                     "Ngày đầu": st.column_config.DateColumn(format="DD/MM/YYYY"),
                                     "Ngày cuối": st.column_config.DateColumn(format="DD/MM/YYYY")})
@@ -7876,7 +7912,7 @@ def kiem_soat_page() -> None:
     ct = dk if not q else dk[dk["Mã đơn"].str.contains(re.escape(q), na=False)]
     ct = ct.sort_values(["Ngày", "Nhân viên", "_i"], ascending=[False, True, True]).assign(
         COD=lambda t: t["COD"].map(lambda v: fmt_int(v) if pd.notna(v) else ""))   # 1.250.000, ô trống để trống
-    cols = ["Ngày", "Mã đơn", "Nhân viên", "Trạng thái", "COD", "Ghi chú"]
+    cols = ["Ngày", "Mã đơn"] + (["Bưu Cục"] if bc_k == "Tất cả" else []) + ["Nhân viên", "Trạng thái", "COD", "Ghi chú"]
     cols = [c for c in cols if c not in ("COD", "Ghi chú") or (ct[c] != "").any()]
     ct = ct[cols]
     st.caption(f"{fmt_int(len(ct))} dòng" + (f" có mã chứa \"{_md_text(q)}\"" if q else ""))
