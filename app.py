@@ -3667,14 +3667,14 @@ def inactive_staff(daily: pd.DataFrame, ref=None) -> dict[str, str]:
     last = daily[daily["Gán"] > 0].groupby("MaNV")["Ngày"].max()
     names = daily.groupby("MaNV")["Nhân viên"].last()
     off = [ma for ma in names.index
-           if ma not in last.index or (ref - last[ma]).days > RANK_INACTIVE_DAYS]
+           if ma not in last.index or (ref - last[ma]).days >= RANK_INACTIVE_DAYS]
     return {ma: names[ma] for ma in off}
 
 
 def inactive_note(removed: list[str]) -> None:
     if removed:
-        with st.expander(f"Đã tự loại {len(removed)} nhân viên nghỉ việc hoặc không có đơn quá "
-                         f"{RANK_INACTIVE_DAYS} ngày"):
+        with st.expander(f"Đã tự loại {len(removed)} nhân viên nghỉ việc (từ {RANK_INACTIVE_DAYS} ngày liên tục "
+                         "không phát sinh lương)"):
             st.markdown("\n".join(f"- {esc(n)}" for n in sorted(removed)))
 HR_FLAG_COLORS = {"low": DANGER, "drop": ACCENT, "absent": "#6C757D", "gan": CAT[3]}
 
@@ -4637,9 +4637,35 @@ ALL_BC = (_bc_vh if len(_bc_vh) > 1 else bc_options(M_GTC, M_DT, DF_LUONG, DF_NS
 
 
 
+def nghi_viec_luong(ref) -> dict[str, str] | None:
+    """Mã NV -> tên của người từ RANK_INACTIVE_DAYS ngày liên tục trở lên KHÔNG PHÁT SINH LƯƠNG tính tới `ref`
+    (sheet Lương theo ngày, Tổng lương > 0). Mốc tính = ngày cuối kỳ đang xem, nhưng không quá ngày mới nhất của
+    sheet Lương (sheet cập nhật chậm thì không coi cả bưu cục là nghỉ). Lương cuối 28/11, xem tới 03/12 -> 5 ngày
+    không lương (29/11–03/12) -> loại. None nếu sheet Lương không phủ tới mốc này (dùng cách cũ theo đơn gán)."""
+    L = DF_LUONG_NGAY
+    if L is None or L.empty or "Ngày" not in L.columns:
+        return None
+    c_nv, c_tong = pick_col(L, [["nhan vien"]]), pick_col(L, [["tong luong"]])
+    if not (c_nv and c_tong) or not L["Ngày"].notna().any():
+        return None
+    moc = min(pd.Timestamp(ref).normalize(), L["Ngày"].max())
+    if L["Ngày"].min() > moc - pd.Timedelta(days=RANK_INACTIVE_DAYS):
+        return None
+    d = L[L["Ngày"] <= moc]
+    d = pd.DataFrame({"MaNV": d[c_nv].map(staff_id), "Tên": d[c_nv].astype(str), "Ngày": d["Ngày"],
+                      "L": pd.to_numeric(_as_series(d[c_tong]), errors="coerce").fillna(0)})
+    d = d[d["MaNV"].astype(str).str.len() > 0]
+    last = d[d["L"] > 0].groupby("MaNV")["Ngày"].max()
+    names = d.sort_values("Ngày").groupby("MaNV")["Tên"].last().map(staff_label)
+    return {ma: names[ma] for ma in names.index
+            if ma not in last.index or (moc - last[ma]).days >= RANK_INACTIVE_DAYS}
+
+
 def nghi_viec(ref) -> dict[str, str]:
-    """Danh sách nghỉ việc / không làm tính tới ngày cuối của kỳ đang xem."""
-    return inactive_staff(hr_daily(DF_NSGTC), ref)
+    """Danh sách nghỉ việc / không làm tính tới ngày cuối của kỳ đang xem: từ 5 ngày liên tục không phát sinh lương.
+    Kỳ cũ hơn dữ liệu sheet Lương thì dùng cách cũ (không có đơn gán từ 5 ngày)."""
+    x = nghi_viec_luong(ref)
+    return x if x is not None else inactive_staff(hr_daily(DF_NSGTC), ref)
 
 def today_vn() -> pd.Timestamp:
     """Ngày hiện tại theo giờ Việt Nam (UTC+7), không phụ thuộc múi giờ máy chủ.
@@ -6238,6 +6264,14 @@ def tham_nien_staff(LN: pd.DataFrame, a, b) -> pd.DataFrame:
     if d.empty:
         return pd.DataFrame(columns=cols)
     d = d.assign(MaNV=d[c_nv].map(staff_id), _vao=parse_dates(d[c_vao])).sort_values("Ngày")
+    # người từ 5 ngày liên tục không phát sinh lương tính tới b: coi như đã nghỉ, không tính còn làm
+    nghi = nghi_viec(b)
+    bo = sorted({nghi[m] for m in d["MaNV"].unique() if m in nghi})
+    d = d[~d["MaNV"].isin(nghi)]
+    if d.empty:
+        out = pd.DataFrame(columns=cols)
+        out.attrs["bo"] = bo
+        return out
     g = d.groupby("MaNV").agg(**{"Nhân viên": (c_nv, "last"), "Bưu Cục": ("Bưu Cục", "last"),
                                  "Vào làm": ("_vao", "first")}).reset_index()
     g = g[g["Vào làm"].notna()]
@@ -6246,7 +6280,9 @@ def tham_nien_staff(LN: pd.DataFrame, a, b) -> pd.DataFrame:
     # "Trên 3 tháng": tính tới ngày cuối của kỳ đã làm đủ 3 tháng lịch (vd. vào 10/08 -> đủ từ 10/11).
     g["Trên 3 tháng"] = g["Vào làm"] + pd.DateOffset(months=3) <= moc
     g["Nhân viên"] = g["Nhân viên"].map(staff_label)
-    return g[cols]
+    out = g[cols].copy()
+    out.attrs["bo"] = bo
+    return out
 
 
 # 3 nhóm đơn hàng lỗi (Hư hỏng / Mất hàng / Backlog). Sheet có 2 bảng cạnh nhau:
@@ -6500,6 +6536,7 @@ def kpi_cong_ty(bc: str, a, b) -> None:
     don_loi_section(bc, a, b, t, ky, ld)
 
     section("Thâm niên nhân viên trên 3 tháng")
+    inactive_note(ln_all.attrs.get("bo", []))
     if ln_all.empty:
         note("Chưa đọc được ngày vào làm của nhân viên (sheet Lương).")
         return
