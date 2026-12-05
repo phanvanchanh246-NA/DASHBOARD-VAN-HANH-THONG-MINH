@@ -615,6 +615,7 @@ h1, h2, h3, h4 {{
 .kpi-chip {{ display: inline-block; font-size: calc(13px * var(--fs)); font-weight: 800; padding: 2px 10px;
             border-radius: 12px; background: #F1F3F5; color: {MUTED}; }}
 .kpi-chip.ok {{ background: #E8F6EC; color: {SUCCESS}; }}
+.kpi-dich {{ font-size: calc(13px * var(--fs)); font-weight: 700; color: {PRIMARY}; margin-top: 8px; line-height: 1.35; }}
 .kpi-chip.bad {{ background: #FDECEE; color: {DANGER}; }}
 .metric-card .m-spark {{ display: block; width: 100%; height: 36px; margin-top: 8px; overflow: visible; }}
 .card-group {{
@@ -2094,7 +2095,45 @@ def bc_kpi_bar(g: pd.DataFrame, title: str, hib: bool, ky: str, fmt=lambda v: f"
     plot_chart(fig, ky=ky, width="stretch")
 
 
-def kpi_progress(name: str, value: float | None, target: float, hib: bool = True) -> bool | None:
+def ve_dich(frame: pd.DataFrame, b, target: float | None, hib: bool = True, a=None) -> str:
+    """Câu "về đích tháng" cho chỉ số tỷ lệ chấm theo tháng: lũy kế từ đầu tháng tới `b`, KPI tháng, và mức cần
+    đạt MỖI NGÀY trong các ngày còn lại để lũy kế cả tháng chạm KPI.
+    Sản lượng các ngày còn lại ước theo sản lượng TB/ngày đã có trong tháng:
+        r = (KPI × (W + W_còn) − lũy_kế × W) ÷ W_còn
+    `a`: ngày đầu khoảng đang xem; khác ngày 1 của tháng thì ghi thêm lũy kế tháng (số trên ô khác lũy kế).
+    Hết tháng, không có số hoặc không có KPI thì trả ""."""
+    if frame is None or frame.empty or not target:
+        return ""
+    b = pd.Timestamp(b).normalize()
+    m0, cuoi = b.replace(day=1), (b + pd.offsets.MonthEnd(0)).normalize()
+    con = (cuoi - b).days
+    x = sl(frame, m0, b)
+    x = x[x["Giá Trị"].notna() & (pd.to_numeric(x["Trọng Số"], errors="coerce") > 0)] if not x.empty else x
+    if con <= 0 or x.empty:
+        return ""
+    w = float(x["Trọng Số"].sum())
+    v = wavg(x["Giá Trị"], x["Trọng Số"])
+    w_con = w / max(x["Ngày"].nunique(), 1) * con
+    r = (target * (w + w_con) - v * w) / w_con
+    dau = (f"Lũy kế tháng {v:,.2f}% · " if a is not None and pd.Timestamp(a).normalize() != m0 else "") + "Về đích tháng:"
+    if hib:
+        if r > 100:
+            tot_da = (v * w + 100 * w_con) / (w + w_con)
+            return (f"{dau} không thể, kể cả đạt 100% mỗi ngày trong {con} ngày còn lại, tháng chỉ lên "
+                    f"được {tot_da:,.2f}%")
+        if r <= 0:
+            return f"{dau} đã chắc chắn đạt KPI tháng"
+        return f"{dau} cần ≥ {r:,.2f}%/ngày trong {con} ngày còn lại"
+    if r < 0:
+        tot_da = v * w / (w + w_con)
+        return (f"{dau} không thể, kể cả 0% mỗi ngày trong {con} ngày còn lại, tháng chỉ xuống được "
+                f"{tot_da:,.2f}%")
+    if r >= 100:
+        return f"{dau} đã chắc chắn đạt KPI tháng"
+    return f"{dau} cần ≤ {r:,.2f}%/ngày trong {con} ngày còn lại"
+
+
+def kpi_progress(name: str, value: float | None, target: float, hib: bool = True, dich: str = "") -> bool | None:
     """Một dòng tiến độ KPI: ô số bên trái (thực tế, KPI, đạt/chưa, thiếu bao nhiêu) và thanh ngang bên phải
     có vùng đỏ/xanh, thanh thực tế và vạch KPI — nhìn là biết KPI bao nhiêu, đang đứng ở đâu.
     hib=False: chỉ số càng thấp càng tốt (tỷ lệ trả hàng). Trả về True/False (đạt/chưa), None nếu không có số."""
@@ -2114,7 +2153,8 @@ def kpi_progress(name: str, value: float | None, target: float, hib: bool = True
     with c1:
         st.markdown(f"<div class='kpi-box {'ok' if ok else 'bad'}'><div class='kpi-name'>{esc(name)}</div>"
                     f"<div class='kpi-val {'ok' if ok else 'bad'}'>{value:,.2f}%</div>"
-                    f"<div class='kpi-target'>{kpi_line}</div>{chip}</div>", unsafe_allow_html=True)
+                    f"<div class='kpi-target'>{kpi_line}</div>{chip}"
+                    + (f"<div class='kpi-dich'>{esc(dich)}</div>" if dich else "") + "</div>", unsafe_allow_html=True)
     scale = 100.0 if hib else max(target * 2.0, value * 1.25, 10.0)
     xanh, do = "#E8F6EC", "#FDECEE"
     steps = ([{"range": [0, target], "color": do}, {"range": [target, scale], "color": xanh}] if hib else
@@ -6511,8 +6551,9 @@ def _kpi_cong_ty(bc: str, a, b) -> None:
         k_tn = None if pd.isna(r["k_tn"]) else float(r["k_tn"])
         w_ca_txt = fmt_int(r["w_ca"])
 
-    def card(name, value, target, hib, unit, sub, spark, fmtv):
+    def card(name, value, target, hib, unit, sub, spark, fmtv, dich=""):
         val = fmtv(value) if value is not None else NO_DATA
+        sub = (sub + " · " if sub and dich else sub) + dich
         if target is not None and value is not None:
             # viền + màu số theo đạt/chưa KPI, dòng "KPI ≥ x · thiếu y" do metric_card ghi
             html = metric_card(name, val, None, unit, hib, sub=sub, ky=ky, spark=spark, target=target, actual=value)
@@ -6537,9 +6578,10 @@ def _kpi_cong_ty(bc: str, a, b) -> None:
     c1, c2, c3, c4 = st.columns(4)
     with c1:
         card("%GTC Sameday (ca 1 + ca 2)", v_gtc, k_gtc, True, "%", f"{w_ca_txt} đơn hàng mới",
-             spark_of(is_ca12(scope(M_CA, bc)), b), pct)
+             spark_of(is_ca12(scope(M_CA, bc)), b), pct, ve_dich(is_ca12(scope(M_CA, bc)), b, k_gtc, True, a))
     with c2:
-        card("%FD · tỷ lệ trả hàng", v_tra, k_tra, False, "%", "càng thấp càng tốt", spark_of(scope(M_TRA, bc), b), pct)
+        card("%FD · tỷ lệ trả hàng", v_tra, k_tra, False, "%", "càng thấp càng tốt", spark_of(scope(M_TRA, bc), b), pct,
+             ve_dich(scope(M_TRA, bc), b, k_tra, False, a))
     with c3:
         card("NV thâm niên trên 3 tháng (người)", v_tn if n_tn else None, k_tn, True, "người",
              f"trên tổng {fmt_int(n_tn)} NV có làm trong kỳ" if n_tn else "", None, fmt_int)
@@ -6680,11 +6722,17 @@ if PAGE == "kpi":
         with _sub_tab5[1]:
             section(f"Thực tế so với KPI vận hành · {fmt_ky(a_kpi, min(b_kpi, REF_DATE))}")
             tom_tat = st.empty()
-            kq = [kpi_progress("%GTC tổng", a_gtc, t_gtc, True),
-                  kpi_progress("%GTC TikTok Shop", a_tts, t_tts, True),
-                  kpi_progress("Tỷ lệ trả hàng (càng thấp càng tốt)", a_tra, t_tra, False),
-                  kpi_progress("ODR TikTok Shop", a_odr, t_odr, True),
-                  kpi_progress("OPR TikTok Shop", a_opr, t_opr, True)]
+            b_dich = min(pd.Timestamp(b_kpi), REF_DATE)
+            kq = [kpi_progress("%GTC tổng", a_gtc, t_gtc, True,
+                               ve_dich(scope(M_GTC, bc_kpi), b_dich, t_gtc, True, a_kpi)),
+                  kpi_progress("%GTC TikTok Shop", a_tts, t_tts, True,
+                               ve_dich(scope(M_TTS, bc_kpi), b_dich, t_tts, True, a_kpi)),
+                  kpi_progress("Tỷ lệ trả hàng (càng thấp càng tốt)", a_tra, t_tra, False,
+                               ve_dich(scope(M_TRA, bc_kpi), b_dich, t_tra, False, a_kpi)),
+                  kpi_progress("ODR TikTok Shop", a_odr, t_odr, True,
+                               ve_dich(scope(M_ODR, bc_kpi), b_dich, t_odr, True, a_kpi)),
+                  kpi_progress("OPR TikTok Shop", a_opr, t_opr, True,
+                               ve_dich(scope(M_OPR, bc_kpi), b_dich, t_opr, True, a_kpi))]
             co_so = [k for k in kq if k is not None]
             n_dat = sum(1 for k in co_so if k)
             tom_tat.markdown(
