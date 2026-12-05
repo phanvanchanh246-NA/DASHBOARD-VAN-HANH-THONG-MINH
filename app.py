@@ -6503,6 +6503,40 @@ def kpi_cong_ty(bc: str, a, b) -> None:
     if ln_all.empty:
         note("Chưa đọc được ngày vào làm của nhân viên (sheet Lương).")
         return
+    # ── Dự báo đến cuối tháng: NV đang làm chưa đủ 3 tháng mà tới cuối tháng sẽ đủ ──
+    cuoi_thang = (b + pd.offsets.MonthEnd(0)).normalize()
+    tn_xem = ln_all if bc == "Tất cả" else ln_all[ln_all["Bưu Cục"].map(norm) == norm(bc)]
+    sap = tn_xem[~tn_xem["Trên 3 tháng"] & (tn_xem["Vào làm"] + pd.DateOffset(months=3) <= cuoi_thang)]
+    du_bao_tn = v_tn + len(sap)
+    ky_db = f"Đến {cuoi_thang:%d/%m/%Y}"
+    d1, d2, d3 = st.columns(3)
+    with d1:
+        st.markdown(metric_card("Đủ 3 tháng hiện tại (người)", fmt_int(v_tn), None, "người", True,
+                                sub=f"tính đến {b:%d/%m/%Y} · trên {fmt_int(n_tn)} NV có làm", ky=ky,
+                                target=k_tn, actual=v_tn if k_tn is not None else None), unsafe_allow_html=True)
+    with d2:
+        ten_sap = ", ".join(f"{x.split(' · ')[-1]} ({d:%d/%m})" for x, d in
+                            zip(sap.sort_values("Vào làm")["Nhân viên"],
+                                sap.sort_values("Vào làm")["Vào làm"] + pd.DateOffset(months=3)))
+        st.markdown(metric_card("Sắp đủ 3 tháng trong tháng (người)", f"+{fmt_int(len(sap))}", None, "người", True,
+                                sub=(ten_sap or "không có ai đủ 3 tháng trước cuối tháng"), ky=ky_db),
+                    unsafe_allow_html=True)
+    with d3:
+        # từng bưu cục: hiện tại + sắp đủ so với KPI bưu cục
+        tung_bc = []
+        if bc == "Tất cả":
+            for _, r in t.iterrows():
+                if pd.isna(r["tn"]):
+                    continue
+                n_sap = int((sap["Bưu Cục"].map(norm) == norm(r["Bưu Cục"])).sum())
+                db_bc = int(r["tn"]) + n_sap
+                dat = "" if pd.isna(r["k_tn"]) else (" ✓" if db_bc >= r["k_tn"] else f" (KPI {fmt_int(r['k_tn'])})")
+                tung_bc.append(f"{str(r['Bưu Cục']).replace('(QBI) ', '')} {db_bc}{dat}")
+        st.markdown(metric_card("Dự báo cuối tháng (người)", fmt_int(du_bao_tn), None, "người", True,
+                                sub=(" · ".join(tung_bc) + " — " if tung_bc else "")
+                                + "nếu nhân viên đang làm tiếp tục làm đến cuối tháng", ky=ky_db, accent=True,
+                                target=k_tn, actual=du_bao_tn if k_tn is not None else None),
+                    unsafe_allow_html=True)
     t1, t2 = st.columns([1, 1.3])
     with t1:
         bc_kpi_bar(t.rename(columns={"tn": "v", "k_tn": "kpi"}), "Số NV thâm niên trên 3 tháng theo bưu cục", True,
@@ -6510,14 +6544,25 @@ def kpi_cong_ty(bc: str, a, b) -> None:
                    fmt=lambda v: f"{fmt_int(v)}", x_suffix="", tong_col="tn_n", don_vi="người")
     with t2:
         tn = ln_all if bc == "Tất cả" else ln_all[ln_all["Bưu Cục"].map(norm) == norm(bc)]
-        moi = tn[~tn["Trên 3 tháng"]].sort_values("Vào làm", ascending=False)
+        moi = tn[~tn["Trên 3 tháng"]].copy()
         st.markdown(f"**Nhân viên chưa đủ 3 tháng ({len(moi)} người)**")
         if moi.empty:
             note("Mọi nhân viên đều đã làm trên 3 tháng.")
         else:
-            st.dataframe(moi[["Nhân viên", "Bưu Cục", "Vào làm", "Tháng"]], hide_index=True, width="stretch",
+            moi["Số ngày đã làm"] = (b.normalize() - moi["Vào làm"]).dt.days
+            moi["Ngày đủ 3 tháng"] = moi["Vào làm"] + pd.DateOffset(months=3)
+            moi["Còn (ngày)"] = (moi["Ngày đủ 3 tháng"] - b.normalize()).dt.days
+            moi["Đủ trong tháng"] = np.where(moi["Ngày đủ 3 tháng"] <= cuoi_thang, "✓ đủ trước "
+                                            f"{cuoi_thang:%d/%m}", "")
+            moi = moi.sort_values("Ngày đủ 3 tháng")
+            st.dataframe(moi[["Nhân viên", "Bưu Cục", "Vào làm", "Số ngày đã làm", "Ngày đủ 3 tháng", "Còn (ngày)",
+                              "Đủ trong tháng"]], hide_index=True, width="stretch",
                          column_config={"Vào làm": st.column_config.DateColumn(format="DD/MM/YYYY"),
-                                        "Tháng": st.column_config.NumberColumn("Số tháng", format="%.1f")})
+                                        "Ngày đủ 3 tháng": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                                        "Số ngày đã làm": st.column_config.NumberColumn(format="%d ngày"),
+                                        "Còn (ngày)": st.column_config.NumberColumn(format="%d ngày")})
+            st.caption(f"Số ngày đã làm tính từ ngày vào làm đến {b:%d/%m/%Y}. Đủ 3 tháng = cùng ngày của 3 tháng "
+                       "sau ngày vào làm (vào 18/11 thì đủ từ 18/02).")
 
 
 # ═══════════════════════════════════════════════════════════════════════
