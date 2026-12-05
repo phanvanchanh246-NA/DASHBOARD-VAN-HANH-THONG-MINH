@@ -645,6 +645,8 @@ h1, h2, h3, h4 {{
 .metric-card.bad {{ border-left-color: {DANGER}; }}
 .metric-card.accent {{ border-left-color: {PRIMARY}; background: #F5FAFD; }}
 
+.a-tag.tag-nhom {{ background: #EEF2F6; color: {MUTED}; margin-left: -4px; }}
+
 /* ── Bảng điểm bưu cục (Tổng quan) ─────────────────────────────────── */
 [class*="st-key-sc_row_"] [data-testid="stHorizontalBlock"], .st-key-sc_head [data-testid="stHorizontalBlock"] {{
     gap: 6px !important; flex-wrap: nowrap !important; }}
@@ -1705,7 +1707,7 @@ def spark_by_day(s: pd.Series):
 
 
 _BC_KEY_OF_PAGE = {"van_hanh": "bc_vh", "kinh_doanh": "bc_kd", "kpi": "bc_kpi", "van_hanh_event": "bc_ev",
-                   "nang_suat": "bc_ns", "kiem_soat_hang": "bc_ksh"}
+                   "nang_suat": "bc_ns", "kiem_soat_hang": "bc_ksh", "truy_thu": "bc_tt", "canh_bao_ns": "bc_hr"}
 
 
 def _goto(page: str, tab: str | None, bc: str | None) -> None:
@@ -4967,7 +4969,8 @@ if PAGE == "tong_quan":
                             key="tabs_ov")
         with _sub_tab1[0]:
             # Hai khối có key: trên điện thoại khối Cảnh báo được đẩy lên trước khối ô số (CSS order).
-            box_cards, box_alerts = st.container(key="ov_cards"), st.container(key="ov_alerts")
+            # Việc cần xử lý đứng trước các ô số (sau bảng điểm bưu cục): quản lý thấy việc phải làm ngay.
+            box_alerts, box_cards = st.container(key="ov_alerts"), st.container(key="ov_cards")
             with box_cards:
                 section(f"Chỉ số nổi bật ngày {REF_DATE:%d/%m/%Y} (N-1)")
             # Bấm vào ô nào thì sang đúng trang/tab chi tiết của chỉ số đó, giữ bưu cục đang xem.
@@ -5023,91 +5026,55 @@ if PAGE == "tong_quan":
                                 link_box(html, f"ov_{k}", page, tab, o_bc)
 
             with box_alerts:
-                section("Cảnh báo — chỉ số chưa đạt KPI")
-                # Chỉ số nào ngày đó không có dòng dữ liệu (vd. bưu cục không có đơn OPR) thì không xét,
-                # tránh báo "0% — CẦN XỬ LÝ" sai.
-                checks = [c for c, has in (
-                    (("GTC tổng", p_gtc["n"], t_gtc_ov, True, "tỷ lệ giao thành công toàn khu vực"), p_gtc["has_n"]),
-                    (("GTC TikTok", p_tts["n"], t_tts_ov, True, "đơn sàn TikTok Shop"), p_tts["has_n"]),
-                    (("ODR TikTok", p_odr["n"], t_odr_ov, True, "cam kết đúng hạn với sàn, thấp là bị phạt"), p_odr["has_n"]),
-                    (("OPR TikTok", p_opr["n"], t_opr_ov, True, "lấy hàng đúng hạn với sàn"), p_opr["has_n"]),
-                    (("Tỷ lệ trả hàng", p_tra["n"], t_tra_ov, False, "đơn quay đầu về kho"), p_tra["has_n"]),
-                ) if has]
-                # Mỗi chỉ số: khung số liệu theo bưu cục và cách đọc mốc KPI riêng của từng bưu cục,
-                # để cảnh báo ghi rõ bưu cục nào kéo chỉ số chung xuống.
-                nguon_bc = {
-                    "GTC tổng": (M_GTC, lambda b: kpi_target([["kpi", "gtc"], ["% gtc"], ["gtc"]], 70.0,
-                                                             exclude=["tts", "tiktok"], bc=b)),
-                    "GTC TikTok": (M_TTS, lambda b: kpi_target([["gtc tts"], ["tts"], ["tiktok"]], 80.0, bc=b)),
-                    "ODR TikTok": (M_ODR, lambda b: kpi_target([["odr"]], 98.0, bc=b)),
-                    "OPR TikTok": (M_OPR, lambda b: kpi_target([["opr"]], 100.0, bc=b)),
-                    "Tỷ lệ trả hàng": (M_TRA, lambda b: kpi_target([["tra hang"], ["tra"]], 5.0, bc=b)),
-                }
+                section(f"Việc cần xử lý hôm nay · {REF_DATE:%d/%m/%Y}")
+                # điền ở cuối file (cần hàm thâm niên, dự báo quá tải, kiểm soát hàng khai báo phía sau)
+                _viec_box = st.container()
 
-                def bc_note(name: str, hib: bool) -> str:
-                    """Câu ghi rõ bưu cục kém nhất của chỉ số `name` (chỉ khi xem 'Tất cả')."""
-                    if bc_ov != "Tất cả" or name not in nguon_bc:
-                        return ""
-                    frame, tgt = nguon_bc[name]
-                    ds = bc_keo_xuong(frame, REF_DATE, hib, tgt)
-                    if not ds:
-                        return ""
-                    # Chỉ ghi bưu cục có tỷ lệ kém nhất (thấp nhất; riêng trả hàng là cao nhất).
-                    x = min(ds, key=lambda z: z["v"]) if hib else max(ds, key=lambda z: z["v"])
-                    txt = f" Bưu cục {'thấp nhất' if hib else 'cao nhất'}: <b>{esc(x['bc'])}</b> ({x['v']:,.2f}%)."
-                    return txt
-                tab_of = {"GTC tổng": "GTC tổng", "GTC TikTok": "TikTok Shop", "ODR TikTok": "TikTok Shop",
-                          "OPR TikTok": "TikTok Shop", "Tỷ lệ trả hàng": "Trả hàng & GTB"}
-                issues = []
-                for name, actual, target, hib, why in checks:
-                    if not target:
-                        continue
+            # Chỉ số toàn khu vực chưa đạt KPI và cảnh báo nhân sự: không vẽ ở đây nữa (đã gộp vào "Việc cần xử lý")
+            # nhưng tab Bưu cục diện đỏ và Nhận định AI vẫn dùng.
+            checks = [c for c, has in (
+                (("GTC tổng", p_gtc["n"], t_gtc_ov, True, "tỷ lệ giao thành công toàn khu vực"), p_gtc["has_n"]),
+                (("GTC TikTok", p_tts["n"], t_tts_ov, True, "đơn sàn TikTok Shop"), p_tts["has_n"]),
+                (("ODR TikTok", p_odr["n"], t_odr_ov, True, "cam kết đúng hạn với sàn, thấp là bị phạt"), p_odr["has_n"]),
+                (("OPR TikTok", p_opr["n"], t_opr_ov, True, "lấy hàng đúng hạn với sàn"), p_opr["has_n"]),
+                (("Tỷ lệ trả hàng", p_tra["n"], t_tra_ov, False, "đơn quay đầu về kho"), p_tra["has_n"]),
+            ) if has]
+            nguon_bc = {
+                "GTC tổng": (M_GTC, lambda b: kpi_target([["kpi", "gtc"], ["% gtc"], ["gtc"]], 70.0,
+                                                         exclude=["tts", "tiktok"], bc=b)),
+                "GTC TikTok": (M_TTS, lambda b: kpi_target([["gtc tts"], ["tts"], ["tiktok"]], 80.0, bc=b)),
+                "ODR TikTok": (M_ODR, lambda b: kpi_target([["odr"]], 98.0, bc=b)),
+                "OPR TikTok": (M_OPR, lambda b: kpi_target([["opr"]], 100.0, bc=b)),
+                "Tỷ lệ trả hàng": (M_TRA, lambda b: kpi_target([["tra hang"], ["tra"]], 5.0, bc=b)),
+            }
+
+            def bc_note(name: str, hib: bool) -> str:
+                """Câu ghi rõ bưu cục kém nhất của chỉ số `name` (chỉ khi xem 'Tất cả')."""
+                if bc_ov != "Tất cả" or name not in nguon_bc:
+                    return ""
+                frame, tgt = nguon_bc[name]
+                ds = bc_keo_xuong(frame, REF_DATE, hib, tgt)
+                if not ds:
+                    return ""
+                x = min(ds, key=lambda z: z["v"]) if hib else max(ds, key=lambda z: z["v"])
+                return f" Bưu cục {'thấp nhất' if hib else 'cao nhất'}: <b>{esc(x['bc'])}</b> ({x['v']:,.2f}%)."
+            issues = []
+            for name, actual, target, hib, why in checks:
+                if target:
                     gap = (actual - target) if hib else (target - actual)
                     if gap < 0:
                         issues.append((abs(gap) / target, name, actual, target, gap, why, hib))
-                issues.sort(reverse=True)
-
-                if issues:
-                    for sev, name, actual, target, gap, why, hib in issues:
-                        tag = "tag-danger" if sev > 0.05 else "tag-warn"
-                        label = "CẦN XỬ LÝ" if sev > 0.05 else "THEO DÕI"
-                        cls = "danger" if sev > 0.05 else ""
-                        link_box(
-                            f"<div class='ghn-alert {cls}'><span class='a-tag {tag}'>{label}</span>"
-                            f"<b>{esc(name)}</b> <b>{actual:,.2f}%</b> · KPI {'' if hib else 'tối đa '}{target:,.2f}% · "
-                            f"lệch <b>{abs(gap):,.2f}%</b>.{bc_note(name, hib)}</div>",
-                            f"ovw_{norm(name).replace(' ', '_')}", "van_hanh", tab_of.get(name), o_bc)
-                else:
-                    st.markdown(
-                        "<div class='ghn-alert ok'><span class='a-tag tag-ok'>ĐẠT KPI</span>"
-                        "Mọi chỉ số đạt KPI.</div>",
-                        unsafe_allow_html=True)
-
-                # Tóm tắt cảnh báo nhân sự (chi tiết ở tab riêng), dùng ngưỡng đang chỉnh bên tab đó
-                hr_day_ov = hr_daily(DF_NSGTC)
-                hr_ov = pd.DataFrame()
-                if bc_ov != "Tất cả" and not hr_day_ov.empty:
-                    hr_day_ov = hr_day_ov[hr_day_ov["Bưu cục"].map(norm) == norm(bc_ov)]
-                if not hr_day_ov.empty:
-                    ss = st.session_state
-                    hr_ov = hr_warnings(hr_day_ov, hr_day_ov["Ngày"].max(),
-                                        ss.get("hr_low", HR_DEFAULTS["low"]), int(ss.get("hr_streak", HR_DEFAULTS["streak"])),
-                                        ss.get("hr_drop", HR_DEFAULTS["drop"]), int(ss.get("hr_absent", HR_DEFAULTS["absent"])),
-                                        ss.get("hr_ratio", HR_DEFAULTS["ratio"]))
-                    if not hr_ov.empty:
-                        n_cao_ov = int((hr_ov["Mức"] == "Cao").sum())
-                        # Bấm vào dòng này để sang trang Cảnh báo nhân sự (không cần câu hướng dẫn).
-                        link_box(
-                            f"<div class='ghn-alert {'danger' if n_cao_ov else ''}'>"
-                            f"<span class='a-tag {'tag-danger' if n_cao_ov else 'tag-warn'}'>NHÂN SỰ</span>"
-                            f"<b>{len(hr_ov)}</b> nhân viên cần chú ý"
-                            + (f" (<b>{n_cao_ov}</b> mức Cao)" if n_cao_ov else "") + ":"
-                            + "".join(f"<br>• <b>{esc(str(r['Nhân viên']).split(' · ')[-1])}</b>"
-                                      f"{' (' + esc(str(r['Bưu cục']).replace('(QBI) ', '')) + ')' if bc_ov == 'Tất cả' else ''}"
-                                      f": {esc(str(r['_tags']).replace('|', ', '))}"
-                                      for _, r in hr_ov.head(8).iterrows())
-                            + (f"<br>… và {len(hr_ov) - 8} người khác." if len(hr_ov) > 8 else "") + "</div>",
-                            "ovw_nhan_su", "canh_bao_ns", None, o_bc)
+            issues.sort(reverse=True)
+            hr_day_ov = hr_daily(DF_NSGTC)
+            hr_ov = pd.DataFrame()
+            if bc_ov != "Tất cả" and not hr_day_ov.empty:
+                hr_day_ov = hr_day_ov[hr_day_ov["Bưu cục"].map(norm) == norm(bc_ov)]
+            if not hr_day_ov.empty:
+                ss = st.session_state
+                hr_ov = hr_warnings(hr_day_ov, hr_day_ov["Ngày"].max(),
+                                    ss.get("hr_low", HR_DEFAULTS["low"]), int(ss.get("hr_streak", HR_DEFAULTS["streak"])),
+                                    ss.get("hr_drop", HR_DEFAULTS["drop"]), int(ss.get("hr_absent", HR_DEFAULTS["absent"])),
+                                    ss.get("hr_ratio", HR_DEFAULTS["ratio"]))
 
         with _sub_tab1[1]:
             # ── Cảnh báo bưu cục %GTC thấp liên tục ────────────────────────────
@@ -8566,12 +8533,10 @@ def bc_scorecard_data(bcs: list[str]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def bc_scorecard(bcs: list[str]) -> None:
-    """Bảng điểm: hàng = bưu cục (nhiều chỉ số đỏ nhất lên đầu), cột = chỉ số; mỗi ô bấm được."""
-    if not bcs:
-        return
-    d = bc_scorecard_data(bcs)
-    if d.empty:
+def bc_scorecard(d: pd.DataFrame) -> None:
+    """Bảng điểm: hàng = bưu cục (nhiều chỉ số đỏ nhất lên đầu), cột = chỉ số; mỗi ô bấm được.
+    `d` từ bc_scorecard_data."""
+    if d is None or d.empty:
         return
     # bỏ cột không bưu cục nào có số (vd. doanh thu chỉ có ở cấp vùng)
     co = d.groupby("k")["v"].apply(lambda x: x.notna().any())
@@ -8631,11 +8596,166 @@ def bc_scorecard(bcs: list[str]) -> None:
                f"{REF_DATE:%d/%m/%Y}; thâm niên tính từ đầu tháng; quá tải là dự báo ngày mai.")
 
 
+VIEC_NHOM = {"kpi": "KPI NGÀY", "thang": "KPI THÁNG", "qt": "QUÁ TẢI MAI", "ns": "NHÂN SỰ", "tt": "TRUY THU",
+             "ks": "KIỂM SOÁT"}
+TRUY_THU_NO_NGAY = 7          # khoản truy thu còn nợ từ 7 ngày sau ngày kết luận trở lên thì đưa vào việc cần xử lý
+
+
+def viec_can_xu_ly(sc: pd.DataFrame, bcs: list[str]) -> list[dict]:
+    """Gom mọi nguồn cảnh báo thành danh sách việc, mỗi việc: điểm nặng (cao = nặng), nhóm, bưu cục, câu mô tả
+    (HTML), trang + tab để bấm sang. Bưu cục chỉ trong `bcs`."""
+    out = []
+    trong = lambda b: norm(b) in {norm(x) for x in bcs}  # noqa: E731
+    # 1. KPI ngày (bảng điểm): đỏ = cần xử lý, cam = theo dõi
+    if sc is not None and not sc.empty:
+        for _, r in sc[sc["muc"].isin(["do", "sat"]) & ~sc["k"].isin(["tn", "qt", "dt"])].iterrows():
+            if not trong(r["Bưu Cục"]):
+                continue
+            gap = abs(r["v"] - r["kpi"])
+            out.append({"diem": (3 if r["muc"] == "do" else 1) + min(gap, 20) / 20, "nhom": "kpi", "bc": r["Bưu Cục"],
+                        "html": f"<b>{esc(r['Chỉ số'])} {r['v']:,.2f}%</b> · KPI {'≥' if r['hib'] else '≤'} "
+                                f"{kpi_txt(r['kpi'])}% · {'thiếu' if r['hib'] else 'vượt'} <b>{gap:,.2f}</b> điểm",
+                        "page": r["page"], "tab": r["tab"]})
+    # 2. KPI tháng: thâm niên dự báo cuối tháng (KPI công ty), doanh thu dự kiến cuối tháng
+    cuoi = (REF_DATE + pd.offsets.MonthEnd(0)).normalize()
+    tn = tham_nien_staff(DF_LUONG_NGAY, REF_DATE.replace(day=1), REF_DATE)
+    kpi_ct = {norm(r["Bưu Cục"]): r for _, r in kpi_cty_bang(REF_DATE.month).iterrows()}
+    for b in bcs:
+        k_tn = kpi_ct.get(norm(b), {}).get("tham_nien", np.nan)
+        x = tn[tn["Bưu Cục"].map(norm) == norm(b)] if not tn.empty else tn
+        if pd.isna(k_tn) or x.empty:
+            continue
+        hien = int(x["Trên 3 tháng"].sum())
+        sap = int((~x["Trên 3 tháng"] & (x["Vào làm"] + pd.DateOffset(months=3) <= cuoi)).sum())
+        if hien + sap < k_tn:
+            thieu = int(k_tn - hien - sap)
+            out.append({"diem": 2.5 + min(thieu, 10) / 10, "nhom": "thang", "bc": b,
+                        "html": f"<b>NV thâm niên {hien}/{fmt_int(k_tn)}</b> · dự báo cuối tháng {hien + sap} "
+                                f"(+{sap} người đủ 3 tháng) · vẫn <b>thiếu {thieu}</b> người",
+                        "page": "kpi", "tab": "KPI công ty"})
+    dt = scope(M_DT, "Tất cả")
+    if not dt.empty and len(bcs) > 1:
+        p_dt = get_period_data(dt, REF_DATE, "sum")
+        mt = kpi_target([["doanh thu"]], 0.0, bc="Tất cả", when=REF_DATE)
+        if p_dt.get("has_m") and mt > 0:
+            du_kien = p_dt["m"] / REF_DATE.day * cuoi.day
+            if du_kien < mt:
+                out.append({"diem": 2.5 + min((mt - du_kien) / mt, 1), "nhom": "thang", "bc": "Toàn khu vực",
+                            "html": f"<b>Doanh thu dự kiến cuối tháng {fmt_money(du_kien)}</b> · mục tiêu "
+                                    f"{fmt_money(mt)} · thiếu <b>{fmt_money(mt - du_kien)}</b> nếu giữ tốc độ hiện tại",
+                            "page": "kinh_doanh", "tab": "Doanh thu"})
+    # 3. Dự báo quá tải ngày mai
+    ev = event_data()
+    gtc_min = parse_num(ev.get("params", {}).get("%GTC tối thiểu", "70%")) or 70.0
+    db = ev_du_bao(ev, gtc_min)
+    nv = db["nv"]
+    if not nv.empty:
+        d_mai = db["bc"]["Ngày"].min() if not db["bc"].empty else REF_DATE + pd.Timedelta(days=1)
+        for b in bcs:
+            x = nv[nv["Bưu Cục"].map(norm) == norm(b)]
+            q = x[x["Cảnh báo"].str.startswith("Quá tải")].sort_values("Tải so với ngưỡng", ascending=False)
+            if q.empty:
+                continue
+            nhan = x[x["Cảnh báo"] == "Còn dư tải"]
+            vuot = int((q["Dự kiến gán"] - q["Ngưỡng"]).sum())
+            ds = ", ".join(f"{esc(str(r['Nhân viên']).split(' · ')[-1])} {fmt_int(r['Dự kiến gán'])}/{fmt_int(r['Ngưỡng'])}"
+                           for _, r in q.head(3).iterrows()) + (f" và {len(q) - 3} người" if len(q) > 3 else "")
+            out.append({"diem": (3 if len(q) >= 3 else 2) + min(vuot, 200) / 200, "nhom": "qt", "bc": b,
+                        "html": f"<b>{len(q)} NV dự kiến quá tải ngày {pd.Timestamp(d_mai):%d/%m}</b> · vượt ngưỡng "
+                                f"{fmt_int(vuot)} đơn: {ds}"
+                                + (f" · chuyển bớt sang: {', '.join(esc(str(v).split(' · ')[-1]) for v in nhan['Nhân viên'].head(3))}"
+                                   if not nhan.empty else ""),
+                        "page": "van_hanh_event", "tab": "Capacity - Nhân sự Cần"})
+    # 4. Nhân sự (ngưỡng đang chỉnh ở trang Cảnh báo nhân sự)
+    hr = hr_daily(DF_NSGTC)
+    if not hr.empty:
+        ss = st.session_state
+        hw = hr_warnings(hr, hr["Ngày"].max(), ss.get("hr_low", HR_DEFAULTS["low"]),
+                         int(ss.get("hr_streak", HR_DEFAULTS["streak"])), ss.get("hr_drop", HR_DEFAULTS["drop"]),
+                         int(ss.get("hr_absent", HR_DEFAULTS["absent"])), ss.get("hr_ratio", HR_DEFAULTS["ratio"]))
+        for b in bcs:
+            x = hw[hw["Bưu cục"].map(norm) == norm(b)] if not hw.empty else hw
+            if x.empty:
+                continue
+            cao = int((x["Mức"] == "Cao").sum())
+            ds = "; ".join(f"{esc(str(r['Nhân viên']).split(' · ')[-1])}: {esc(str(r['_tags']).replace('|', ', '))}"
+                           for _, r in x.head(3).iterrows()) + (f"; và {len(x) - 3} người" if len(x) > 3 else "")
+            out.append({"diem": (2 if cao else 1) + min(len(x), 10) / 20, "nhom": "ns", "bc": b,
+                        "html": f"<b>{len(x)} nhân viên cần chú ý</b>" + (f" ({cao} mức Cao)" if cao else "") + f" · {ds}",
+                        "page": "canh_bao_ns", "tab": None})
+    # 5. Truy thu còn nợ từ 7 ngày sau ngày kết luận
+    tt = DF_TRUY_THU
+    c_con, c_nv = pick_col(tt, [["can truy thu them"]]), pick_col(tt, [["nhan vien"]])
+    if not tt.empty and c_con and "Ngày" in tt.columns:
+        x = tt.assign(_con=pd.to_numeric(tt[c_con], errors="coerce").fillna(0))
+        x = x[(x["_con"] > 0) & (x["Ngày"] <= REF_DATE - pd.Timedelta(days=TRUY_THU_NO_NGAY))]
+        for b in bcs:
+            y = x[x["Bưu Cục"].map(norm) == norm(b)]
+            if y.empty:
+                continue
+            out.append({"diem": 1.5 + min(float(y["_con"].sum()) / 5_000_000, 1), "nhom": "tt", "bc": b,
+                        "html": f"<b>Còn nợ truy thu {fmt_money(y['_con'].sum())}</b> · {len(y)} khoản"
+                                + (f" của {y[c_nv].map(staff_id).nunique()} nhân viên" if c_nv else "")
+                                + f" · kết luận từ {TRUY_THU_NO_NGAY} ngày trước trở lên, cộng dồn mọi tháng",
+                        "page": "truy_thu", "tab": None})
+    # 6. Kiểm soát hàng: đơn ghi từ 2 ngày trở lên trong tháng của ngày ghi mới nhất
+    kq = ksh_data()
+    if not kq.get("loi") and not kq["d"].empty:
+        k = kq["d"]
+        k = k[k["Ngày"] >= k["Ngày"].max().replace(day=1)]
+        for b in bcs:
+            y = k[k["Bưu Cục"].map(norm) == norm(b)]
+            if y.empty:
+                continue
+            lap = int((y.groupby("Mã đơn")["Ngày"].nunique() >= 2).sum())
+            if lap:
+                out.append({"diem": 1.5 + min(lap, 20) / 40, "nhom": "ks", "bc": b,
+                            "html": f"<b>{lap} đơn ghi kiểm soát từ 2 ngày trở lên</b> trong tháng "
+                                    f"{k['Ngày'].max():%m/%Y} · cần xử lý dứt điểm",
+                            "page": "kiem_soat_hang", "tab": None})
+    return sorted(out, key=lambda v: -v["diem"])
+
+
+def viec_can_xu_ly_hien(ds: list[dict], bc_xem: str) -> None:
+    """Vẽ danh sách việc: nặng nhất trước, 10 việc đầu hiện sẵn, còn lại trong mục mở rộng."""
+    if not ds:
+        st.markdown("<div class='ghn-alert ok'><span class='a-tag tag-ok'>ỔN</span>Không có việc nào cần xử lý: "
+                    "mọi chỉ số đạt KPI, không có nhân viên dự kiến quá tải, không có nợ truy thu hay đơn tồn "
+                    "kiểm soát.</div>", unsafe_allow_html=True)
+        return
+    n_can = sum(1 for v in ds if v["diem"] >= 2.5)
+    st.caption(f"{len(ds)} việc · {n_can} việc cần xử lý ngay. Xếp từ nặng đến nhẹ; bấm vào dòng để xem chi tiết.")
+
+    def ve(i, v):
+        nang = v["diem"] >= 2.5
+        bc_txt = str(v["bc"]).replace("(QBI) ", "")
+        link_box(f"<div class='ghn-alert {'danger' if nang else ''}'>"
+                 f"<span class='a-tag {'tag-danger' if nang else 'tag-warn'}'>{'CẦN XỬ LÝ' if nang else 'THEO DÕI'}</span>"
+                 f"<span class='a-tag tag-nhom'>{VIEC_NHOM[v['nhom']]}</span>"
+                 f"<b>{esc(bc_txt)}</b> · {v['html']}</div>",
+                 f"viec_{i}", v["page"], v["tab"], v["bc"] if v["bc"] in ALL_BC else bc_xem)
+    for i, v in enumerate(ds[:10]):
+        ve(i, v)
+    if len(ds) > 10:
+        with st.expander(f"Xem thêm {len(ds) - 10} việc nhẹ hơn"):
+            for i, v in enumerate(ds[10:], start=10):
+                ve(i, v)
+
+
 if PAGE == "tong_quan":
-    with _sc_box:
-        try:
-            bc_scorecard([x for x in ALL_BC if x != "Tất cả"])
-        except Exception as exc:  # noqa: BLE001  (bảng điểm lỗi thì không làm hỏng cả trang)
+    _bcs = [x for x in ALL_BC if x != "Tất cả"]
+    try:
+        _sc = bc_scorecard_data(_bcs)
+    except Exception as exc:  # noqa: BLE001  (bảng điểm lỗi thì không làm hỏng cả trang)
+        _sc = pd.DataFrame()
+        with _sc_box:
             note(f"Chưa dựng được bảng điểm bưu cục: {type(exc).__name__}: {exc}")
+    with _sc_box:
+        bc_scorecard(_sc)
+    with _viec_box:
+        try:
+            viec_can_xu_ly_hien(viec_can_xu_ly(_sc, _bcs if bc_ov == "Tất cả" else [bc_ov]), bc_ov)
+        except Exception as exc:  # noqa: BLE001
+            note(f"Chưa tổng hợp được việc cần xử lý: {type(exc).__name__}: {exc}")
 
 _man_cho.empty()      # trang đã vẽ xong: bỏ màn chờ logo
