@@ -93,3 +93,73 @@ Bảng lương theo nhân viên (cột "Tổng…") và Truy thu (cột "Mã đ�
 4. Mục 10–13, sau đó đến P2.
 
 Mỗi bước: chạy app, chụp lại trang Tổng quan, Vận hành › TikTok, Kinh doanh, Năng suất › Lương ở 1440px và 390px để so trước/sau.
+
+---
+
+# Lần 2 (05/12/2026, commit 8ae751e) — Dashboard có giúp Quản lý đánh giá tình hình bưu cục không?
+
+## Đã sửa so với lần 1
+- Màu ô số liệu theo KPI, có dòng "KPI ≥ 71% · vượt 2.67%".
+- Trang Tổng quan chia nhóm Vận hành / TikTok / Kinh doanh.
+- Sparkline trung tính, chấm điểm cuối.
+- Biểu đồ 30 ngày tách 4 ô; trục được zoom.
+- Combo chart tách hai tầng; bullet chart có nhãn KPI gọn.
+- Nút sidebar chuyển thành nút phụ.
+
+## Kết luận
+Đạt khoảng **70%** cho người xem là quản lý.
+- **Tốt:** trả lời được câu hỏi "toàn khu vực có đạt KPI không".
+- **Chưa tốt:** câu hỏi quan trọng nhất của quản lý là **"bưu cục nào đang có vấn đề, ở chỉ số nào, nghiêm trọng đến đâu, ai phải làm gì"**. Muốn trả lời câu này, hiện vẫn phải đổi bộ lọc bưu cục rồi mở 4–5 trang khác nhau.
+
+## Những chỗ chưa giúp quản lý đánh giá bưu cục
+
+### M1. Thiếu "bảng điểm bưu cục" (scorecard) ngay trên trang Tổng quan — QUAN TRỌNG NHẤT
+Các ô trên trang Tổng quan đều là số gộp "Tất cả". Gộp 3 bưu cục có KPI khác nhau (Phong Nha 80%, Đồng Hới 68%, Đồng Thuận 70%) sẽ che mất bưu cục yếu.
+**Đề xuất:** đặt ngay dưới banner một ma trận **hàng = bưu cục, cột = chỉ số**:
+- Các cột: Sản lượng, %Gán, %GTC, Trả hàng, GTB, GTC TTS, ODR, OPR, Doanh thu lũy kế (% mục tiêu), NV thâm niên, NV quá tải ngày mai.
+- Mỗi ô ghi giá trị cùng **chênh lệch so với KPI của chính bưu cục đó**, tô 3 mức: đạt / sát ngưỡng (trong khoảng 1 điểm) / không đạt.
+- Thêm cột cuối "Số chỉ số đỏ" và sắp xếp bưu cục theo cột này.
+- Bấm vào ô thì sang trang chi tiết, đã lọc sẵn bưu cục đó (đã có sẵn `link_box`).
+
+### M2. Khối cảnh báo nói "Mọi chỉ số đạt KPI" trong khi thực tế có chỉ số đang đỏ
+- Trang Tiến độ KPI hiện **NV thâm niên 23/31, thiếu 8** và dự báo cuối tháng thiếu 4 (Đồng Hới 11/12, Đồng Thuận 8/11). Trang Tổng quan không nhắc đến.
+- Trang Capacity hiện **8/32 NV quá tải ngày mai**. Trang Tổng quan cũng không nhắc đến.
+**Đề xuất:** gộp mọi nguồn cảnh báo vào một khối "Việc cần xử lý hôm nay", gồm KPI ngày, KPI tháng (thâm niên, doanh thu), dự báo quá tải, nhân sự, truy thu quá hạn, đơn kiểm soát ≥2 ngày. Mỗi dòng ghi **bưu cục, mức độ, đường link**, sắp từ nặng đến nhẹ.
+
+### M3. Hai bộ KPI cho cùng một khái niệm
+- Tổng quan và Thực tế so với KPI: %GTC tổng KPI **71%**, trả hàng KPI **≤6%**.
+- KPI công ty: %GTC Sameday KPI **74.62%**, %FD KPI **≤7.5%**.
+Quản lý sẽ hỏi "rốt cuộc đang đạt KPI nào".
+**Đề xuất:** đặt tên rõ ràng ("KPI vận hành ngày" và "KPI công ty chấm tháng"), ghi một dòng định nghĩa và nguồn cho mỗi KPI (tooltip ⓘ). Nếu cả hai cùng cần thiết thì hiển thị cạnh nhau trên scorecard M1.
+
+### M4. So sánh bưu cục bằng giá trị tuyệt đối thay vì khoảng cách tới KPI
+Ở "So sánh giữa bưu cục", Phong Nha 82.85% trông vượt trội, nhưng so với KPI riêng thì cả 3 bưu cục chỉ vượt khoảng 2.5–2.9 điểm.
+**Đề xuất:** thêm chế độ "Chênh so với KPI (điểm)": biểu đồ cột phân kỳ quanh 0, sắp xếp bưu cục từ tệ nhất.
+
+### M5. Thiếu góc nhìn "tháng này có về đích không" cho từng chỉ số
+Hiện chỉ có Doanh thu và Thâm niên là có dự báo cuối tháng.
+**Đề xuất:** với các chỉ số chấm theo tháng (%GTC Sameday, %FD, ODR, OPR), thêm "Lũy kế tháng / KPI / cần đạt bao nhiêu mỗi ngày còn lại để về đích". Ví dụ: "cần ≥ 70.4%/ngày trong 27 ngày còn lại". Đây là con số quản lý có thể giao thẳng cho trưởng bưu cục.
+
+### M6. Thiếu nguyên nhân gốc khi một chỉ số xấu đi
+Khi %GTC giảm, quản lý cần biết ngay là do ca nào, tuyến/nhân viên nào, hay do hàng về tăng đột biến.
+**Đề xuất:** dưới mỗi ô chỉ số trên trang Vận hành, thêm "Đóng góp vào mức giảm":
+- top 3 nhân viên hoặc ca kéo chỉ số xuống nhiều nhất (tính theo `Δ% × trọng số`),
+- tỷ lệ sản lượng so với trung bình 7 ngày.
+Hàm `bc_keo_xuong` đã làm việc này ở cấp bưu cục; có thể mở rộng xuống cấp nhân viên và ca.
+
+### M7. Trang Capacity quá dày đặc
+Trang có 4 biểu đồ và rất nhiều chữ chú thích. Biểu đồ "Đơn gán dự kiến so với ngưỡng tải" là thông tin hành động tốt nhất, nhưng đang nằm cuối trang.
+**Đề xuất:**
+- Đưa khối "Dự báo ngày mai" lên đầu trang.
+- Rút biểu đồ quá tải thành **danh sách hành động**: "Chuyển ~X đơn từ A sang B".
+- Thu các đoạn chú thích dài vào một mục "Cách tính".
+- Ô "Lượt cảnh báo 33/93" cần ghi rõ đơn vị (là ngày × bưu cục?).
+
+### M8. Trang Kiểm soát hàng
+Thiếu cột **Bưu cục** trong bảng và thiếu phân bổ theo bưu cục. Bảng "Đơn ghi ≥2 ngày" nên tô màu theo số ngày và có cột "Người chịu trách nhiệm xử lý".
+
+### M9. Trên điện thoại (quản lý xem chủ yếu bằng điện thoại)
+Trang Tổng quan nên mở đầu bằng: (1) scorecard M1 rút gọn thành 3 thẻ bưu cục, mỗi thẻ ghi "X/Y chỉ số đạt" kèm 2 chỉ số đỏ nặng nhất; (2) khối "Việc cần xử lý". Lưới ô số liệu chi tiết để phía sau.
+
+## Thứ tự đề xuất
+M1 → M2 → M3 → M5 → M4 → M6 → M7–M9.
