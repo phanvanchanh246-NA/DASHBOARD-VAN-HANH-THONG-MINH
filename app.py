@@ -1541,6 +1541,21 @@ def note(msg: str):
     st.markdown(f"<div class='note-box'>{esc(msg)}</div>", unsafe_allow_html=True)
 
 
+# ── Hai bộ KPI: đặt tên rõ ràng ở mọi ô số / biểu đồ ───────────────────────────────────────────────
+KPI_DINH_NGHIA = {
+    "KPI vận hành": "KPI vận hành: mốc từ sheet KPI (theo tháng và bưu cục), so với số của ngày / kỳ đang xem. "
+                    "Gồm %GTC tổng, %GTC TikTok, ODR, OPR, tỷ lệ trả hàng, GTB, doanh thu.",
+    "KPI công ty": "KPI công ty: mốc công ty chấm theo THÁNG từ sheet KPI công ty, so với lũy kế tháng. "
+                   "Gồm %GTC Sameday (hàng mới ca 1 + ca 2), %FD (trả hàng), Lost Rate (3 nhóm đơn lỗi), "
+                   "số NV thâm niên trên 3 tháng.",
+}
+_KPI_TEN = ["KPI vận hành"]      # bộ KPI đang vẽ; tab KPI công ty đổi tạm sang "KPI công ty"
+
+
+def kpi_ten() -> str:
+    return _KPI_TEN[0]
+
+
 def metric_card(title: str, value: str, delta: float | None = None, unit: str = "%",
                 higher_is_better: bool = True, has_prev: bool = True,
                 accent: bool = False, sub: str = "", ky: str = "", spark=None,
@@ -1581,7 +1596,8 @@ def metric_card(title: str, value: str, delta: float | None = None, unit: str = 
             gtxt, ktxt = fmt_money(gap), fmt_money(target)
         else:
             gtxt, ktxt = fmt_int(gap), fmt_int(target)
-        kpihtml = (f"<div class='m-kpi {'ok' if dat else 'bad'}'>KPI {'≥' if higher_is_better else '≤'} {ktxt} · "
+        kpihtml = (f"<div class='m-kpi {'ok' if dat else 'bad'}' title='{esc(KPI_DINH_NGHIA[kpi_ten()])}'>"
+                   f"{kpi_ten()} ⓘ {'≥' if higher_is_better else '≤'} {ktxt} · "
                    + (f"{'vượt' if higher_is_better else 'thấp hơn'} {gtxt}" if dat else
                       f"{'thiếu' if higher_is_better else 'vượt'} {gtxt}") + "</div>")
     kyhtml = f"<div class='m-ky'>{esc(ky)}</div>" if ky else ""
@@ -1910,7 +1926,8 @@ def two_row_fig(x, bars: list, lines: list, title: str, target: float | None = N
     if target and xs:
         tat_ca.append(target)
         fig.add_trace(go.Scatter(x=[xs[0], xs[-1]], y=[target, target], mode="lines",
-                                 name=f"KPI {kpi_txt(target)}{'%' if line_pct else ''}", hoverinfo="skip", line=KPI_LINE),
+                                 name=f"{kpi_ten()} {kpi_txt(target)}{'%' if line_pct else ''}", hoverinfo="skip",
+                                 line=KPI_LINE),
                       row=1, col=1)
     rng = zoom_range(tat_ca, line_pct)
     fig.update_yaxes(title_text=line_title, row=1, col=1, ticksuffix="%" if line_pct else "",
@@ -1976,7 +1993,7 @@ def _line_fig(g: pd.DataFrame, title: str, color: str, unit: str, target, y_titl
                       cliponaxis=False)
     if target:
         fig.add_hline(y=target, line_dash="dash", line_color=KPI_LINE["color"], line_width=1.5,
-                      annotation_text=f"KPI {kpi_txt(target)}{'%' if unit == '%' else ''}",
+                      annotation_text=f"{kpi_ten()} {kpi_txt(target)}{'%' if unit == '%' else ''}",
                       annotation_position="top right", annotation_font=dict(size=11, color=KPI_LINE["color"]))
     fig.update_yaxes(ticksuffix="%" if unit == "%" else "",
                      title_text=y_title or ("Tỷ lệ (%)" if unit == "%" else "Giá trị"))
@@ -2056,16 +2073,16 @@ def bc_kpi_bar(g: pd.DataFrame, title: str, hib: bool, ky: str, fmt=lambda v: f"
     co_kpi = g[g["kpi"].notna()]
     if not co_kpi.empty:
         # Vạch KPI riêng từng bưu cục, KHÔNG ghi chữ trên vạch (chữ đè lên cột); KPI ghi ở nhãn bên phải.
-        fig.add_trace(go.Scatter(x=co_kpi["kpi"], y=co_kpi["Bưu Cục"], mode="markers", name="KPI",
+        fig.add_trace(go.Scatter(x=co_kpi["kpi"], y=co_kpi["Bưu Cục"], mode="markers", name=kpi_ten(),
                                  marker=dict(symbol="line-ns", size=30, line=dict(width=3, color=KPI_LINE["color"])),
-                                 hovertemplate="%{y}<br>KPI %{x}<extra></extra>"))
+                                 hovertemplate="%{y}<br>" + kpi_ten() + " %{x}<extra></extra>"))
     x_max = float(max(g["v"].max(), co_kpi["kpi"].max() if not co_kpi.empty else 0,
                       g[tong_col].max() if tong_col else 0)) or 1.0
     # Nhãn gom ở cột bên phải biểu đồ: "thực tế / KPI", không bị vạch KPI cắt ngang.
     nhan = []
     for _, r in g.iterrows():
         v_txt = f"{fmt(r['v'])}/{fmt(r[tong_col])} {don_vi}".strip() if tong_col else fmt(r["v"])
-        nhan.append(f"<b>{v_txt}</b>" + (f"  ·  KPI {kpi_txt(r['kpi'])}{x_suffix}" if pd.notna(r["kpi"]) else ""))
+        nhan.append(f"<b>{v_txt}</b>" + (f"  ·  {kpi_ten()} {kpi_txt(r['kpi'])}{x_suffix}" if pd.notna(r["kpi"]) else ""))
     fig.add_trace(go.Scatter(x=[x_max * 1.04] * len(g), y=g["Bưu Cục"], mode="text", text=nhan,
                              textposition="middle right", hoverinfo="skip", cliponaxis=False,
                              textfont=dict(size=12, color=[m if m != PRIMARY else TEXT for m in mau])))
@@ -2082,7 +2099,8 @@ def kpi_progress(name: str, value: float | None, target: float, hib: bool = True
     có vùng đỏ/xanh, thanh thực tế và vạch KPI — nhìn là biết KPI bao nhiêu, đang đứng ở đâu.
     hib=False: chỉ số càng thấp càng tốt (tỷ lệ trả hàng). Trả về True/False (đạt/chưa), None nếu không có số."""
     c1, c2 = st.columns([1, 2.3], vertical_alignment="center")
-    kpi_line = f"KPI {'≥' if hib else '≤'} {kpi_txt(target)}%"
+    kpi_line = (f"<span title='{esc(KPI_DINH_NGHIA[kpi_ten()])}'>{kpi_ten()} ⓘ</span> "
+                f"{'≥' if hib else '≤'} {kpi_txt(target)}%")
     if value is None:
         with c1:
             st.markdown(f"<div class='kpi-box'><div class='kpi-name'>{esc(name)}</div>"
@@ -2114,7 +2132,7 @@ def kpi_progress(name: str, value: float | None, target: float, hib: bool = True
     gan = abs(xk - xv) < 0.12
     fig.add_annotation(x=xk, y=0.66, xref="paper", yref="paper", yanchor="bottom", showarrow=False,
                        xanchor=("right" if gan and xk < xv else "left" if gan else "center"),
-                       text=f"<b>KPI {kpi_txt(target)}%</b>", font=dict(size=13, color=TEXT))
+                       text=f"<b>{kpi_ten()} {kpi_txt(target)}%</b>", font=dict(size=13, color=TEXT))
     # Số thực tế ghi TRONG đầu thanh (chữ trắng); thanh quá ngắn thì ghi ngay sau đầu thanh.
     trong = xv >= 0.15
     fig.add_annotation(x=xv - 0.006 if trong else xv + 0.006, y=0.37, xref="paper", yref="paper",
@@ -5035,7 +5053,7 @@ if PAGE == "tong_quan":
                         cls = "danger" if sev > 0.05 else ""
                         link_box(
                             f"<div class='ghn-alert {cls}'><span class='a-tag {tag}'>{label}</span>"
-                            f"<b>{esc(name)}</b> <b>{actual:,.2f}%</b> · KPI {'' if hib else 'tối đa '}{target:,.2f}% · "
+                            f"<b>{esc(name)}</b> <b>{actual:,.2f}%</b> · KPI vận hành {'' if hib else 'tối đa '}{target:,.2f}% · "
                             f"lệch <b>{abs(gap):,.2f}%</b>.{bc_note(name, hib)}</div>",
                             f"ovw_{norm(name).replace(' ', '_')}", "van_hanh", tab_of.get(name), o_bc)
                 else:
@@ -5243,7 +5261,7 @@ if PAGE == "tong_quan":
                         ys += kd
                         fig_ov.add_trace(go.Scatter(x=d["Ngày"], y=kd, mode="lines+text", line_shape="hv",
                                                     line=KPI_LINE, hoverinfo="skip", showlegend=False,
-                                                    text=[""] * (len(kd) - 1) + [f"KPI {kpi_txt(kd[-1])}%"],
+                                                    text=[""] * (len(kd) - 1) + [f"{kpi_ten()} {kpi_txt(kd[-1])}%"],
                                                     textposition="bottom left",
                                                     textfont=dict(size=10, color=KPI_LINE["color"])),
                                          row=r_, col=c_)
@@ -5425,7 +5443,7 @@ if PAGE == "van_hanh":
                                             textfont=dict(color="#1F2A44", **LABEL_FONT)))
                     if t_gtc_vh:
                         fig_ss.add_hline(y=t_gtc_vh, line_color=DANGER, line_dash="dash",
-                                         annotation_text=f"KPI {kpi_txt(t_gtc_vh)}%",
+                                         annotation_text=f"{kpi_ten()} {kpi_txt(t_gtc_vh)}%",
                                          annotation_position="top right", annotation_bgcolor="#FFFFFF",
                                          annotation_font=dict(color=DANGER, size=11))
                     vals = [v for v in nay + truoc if pd.notna(v)] + ([t_gtc_vh] if t_gtc_vh else [])
@@ -5479,7 +5497,7 @@ if PAGE == "van_hanh":
                                                                    **LABEL_FONT)))
                     if t_gtc_vh:
                         fig_ca2.add_hline(y=t_gtc_vh, line_color=DANGER, line_dash="dash",
-                                          annotation_text=f"KPI {kpi_txt(t_gtc_vh)}%",
+                                          annotation_text=f"{kpi_ten()} {kpi_txt(t_gtc_vh)}%",
                                           annotation_position="bottom right")
                     fig_ca2.update_layout(title="%GTC theo ca từng ngày", height=430)
                     fig_ca2.update_yaxes(ticksuffix="%")
@@ -6427,6 +6445,15 @@ def don_loi_section(bc: str, a, b, t: pd.DataFrame, ky: str, ld: dict) -> None:
 
 
 def kpi_cong_ty(bc: str, a, b) -> None:
+    """Tab KPI công ty: mọi ô số / biểu đồ trong tab ghi "KPI công ty" (không phải KPI vận hành)."""
+    _KPI_TEN[0] = "KPI công ty"
+    try:
+        _kpi_cong_ty(bc, a, b)
+    finally:
+        _KPI_TEN[0] = "KPI vận hành"
+
+
+def _kpi_cong_ty(bc: str, a, b) -> None:
     """Tab KPI công ty (KPI theo sheet KPI công ty, mỗi bưu cục một mức):
     %GTC Sameday (hàng mới ca 1 + ca 2), %FD (tỷ lệ trả hàng), số NV thâm niên trên 3 tháng.
     Lost Rate / 3 nhóm đơn lỗi chưa có số liệu thực tế: ghi chờ bổ sung."""
@@ -6636,11 +6663,22 @@ if PAGE == "kpi":
 
         a_gtc, a_tts, a_tra, a_odr, a_opr = (agg_kpi(f) for f in (M_GTC, M_TTS, M_TRA, M_ODR, M_OPR))
 
-        _sub_tab5 = st.tabs(['KPI công ty', 'Thực tế so với KPI', 'Nhận định AI'], key="tabs_kpi")
+        with st.expander("Hai bộ KPI: KPI công ty và KPI vận hành khác nhau thế nào?", key="exp_hai_kpi"):
+            st.markdown(
+                "| | **KPI công ty** (tab đầu) | **KPI vận hành** (tab thứ hai) |\n|---|---|---|\n"
+                "| Nguồn | Sheet **KPI công ty**, mỗi bưu cục một mức | Sheet **KPI**, theo tháng và bưu cục |\n"
+                "| Cách chấm | Theo **tháng**: lũy kế tháng so với mốc | Theo **ngày / kỳ đang xem** (N-1, tuần, tháng) |\n"
+                "| Chỉ số | %GTC Sameday (hàng mới ca 1 + ca 2), %FD (trả hàng), Lost Rate, NV thâm niên trên 3 tháng"
+                " | %GTC tổng, %GTC TikTok, ODR, OPR, tỷ lệ trả hàng, GTB, doanh thu |\n"
+                "| Dùng ở | Tab KPI công ty | Tổng quan, Vận hành, tab KPI vận hành |\n\n"
+                "Hai bộ khác mốc vì khác cách tính: %GTC Sameday chỉ tính hàng mới ca 1 + ca 2 (không gồm hàng tồn) "
+                "nên mốc khác %GTC tổng; %FD là mốc trả hàng công ty chấm theo tháng. Mỗi ô số ghi rõ "
+                "**KPI vận hành** hay **KPI công ty**; rê chuột vào dấu ⓘ để xem định nghĩa.")
+        _sub_tab5 = st.tabs(['KPI công ty', 'KPI vận hành', 'Nhận định AI'], key="tabs_kpi")
         with _sub_tab5[0]:
             kpi_cong_ty(bc_kpi, a_kpi, b_kpi)
         with _sub_tab5[1]:
-            section(f"Thực tế so với KPI · {fmt_ky(a_kpi, min(b_kpi, REF_DATE))}")
+            section(f"Thực tế so với KPI vận hành · {fmt_ky(a_kpi, min(b_kpi, REF_DATE))}")
             tom_tat = st.empty()
             kq = [kpi_progress("%GTC tổng", a_gtc, t_gtc, True),
                   kpi_progress("%GTC TikTok Shop", a_tts, t_tts, True),
