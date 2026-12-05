@@ -1769,6 +1769,80 @@ def period_cards(df: pd.DataFrame, ref, unit="%", higher_is_better=True,
     return p
 
 
+def nguyen_nhan_gtc(bc: str, ngay) -> str:
+    """Khi %GTC tổng ngày `ngay` GIẢM so với ngày có số liệu liền trước: HTML liệt kê nguyên nhân —
+    sản lượng so với TB 7 ngày trước, ca / loại hàng và 3 nhân viên kéo %GTC xuống nhiều nhất.
+    Mức đóng góp (điểm %) = (%GTC hôm nay − mốc so sánh) × tỷ trọng đơn của ca / nhân viên đó trong ngày:
+    ca so với chính ca đó ngày trước; nhân viên so với %GTC TB 7 ngày trước của chính người đó.
+    Không giảm hoặc thiếu số liệu thì trả ""."""
+    ngay = pd.Timestamp(ngay).normalize()
+    g = scope(M_GTC, bc)
+    if g is None or g.empty:
+        return ""
+    ngays = sorted(g.loc[g["Ngày"] <= ngay, "Ngày"].unique())
+    if len(ngays) < 2 or pd.Timestamp(ngays[-1]) != ngay:
+        return ""
+    truoc = pd.Timestamp(ngays[-2])
+    d0, d1 = g[g["Ngày"] == ngay], g[g["Ngày"] == truoc]
+    r0, r1 = wavg(d0["Giá Trị"], d0["Trọng Số"]), wavg(d1["Giá Trị"], d1["Trọng Số"])
+    if not (r0 < r1):
+        return ""
+    dong = []
+    # 1. sản lượng so với TB 7 ngày có số liệu trước đó
+    tr7 = [pd.Timestamp(x) for x in ngays[-8:-1]]
+    vol0 = float(d0["Trọng Số"].sum())
+    vol7 = float(g[g["Ngày"].isin(tr7)].groupby("Ngày")["Trọng Số"].sum().mean()) if tr7 else 0.0
+    if vol7:
+        dong.append(f"Sản lượng <b>{fmt_int(vol0)}</b> đơn, <b>{(vol0 / vol7 - 1) * 100:+.0f}%</b> so với TB 7 ngày "
+                    f"trước ({fmt_int(vol7)} đơn/ngày)")
+    # 2. ca / loại hàng (sheet Sản lượng theo ca)
+    ca = scope(M_CA, bc)
+    if ca is not None and not ca.empty and "Chiều" in ca.columns:
+        def theo_ca(n):
+            x = ca[ca["Ngày"] == n].dropna(subset=["Giá Trị"])
+            x = x.assign(_p=x["Giá Trị"] * x["Trọng Số"]).groupby("Chiều").agg(p=("_p", "sum"), w=("Trọng Số", "sum"))
+            x = x[x["w"] > 0]
+            x["r"] = x["p"] / x["w"]
+            return x
+        c0, c1 = theo_ca(ngay), theo_ca(truoc)
+        if not c0.empty and not c1.empty:
+            c = c0.join(c1["r"].rename("r1"), how="inner")
+            c["dg"] = (c["r"] - c["r1"]) * c["w"] / c0["w"].sum()
+            c = c[c["dg"] < 0].sort_values("dg")
+            if not c.empty:
+                dong.append("Ca kéo xuống: " + "; ".join(
+                    f"<b>{esc(str(k))}</b> {r['r1']:.1f}% → {r['r']:.1f}% (<b>{r['dg']:+.2f}</b> điểm)"
+                    for k, r in c.head(3).iterrows()))
+    # 3. nhân viên (sheet Năng suất nhân viên): so với %GTC TB 7 ngày trước của chính người đó
+    hr = hr_daily(DF_NSGTC)
+    if not hr.empty:
+        if bc != "Tất cả":
+            hr = hr[hr["Bưu cục"].map(norm) == norm(bc)]
+        h0 = hr[(hr["Ngày"] == ngay) & (hr["Gán"] > 0)]
+        h7 = hr[(hr["Ngày"] < ngay) & (hr["Ngày"] >= ngay - pd.Timedelta(days=7)) & (hr["Gán"] > 0)]
+        if not h0.empty and not h7.empty:
+            base = h7.groupby("MaNV")[["Gán", "GTC"]].sum()
+            base = (base["GTC"] / base["Gán"] * 100).rename("r7")
+            x = h0.set_index("MaNV").join(base, how="inner")
+            x["r"] = x["GTC"] / x["Gán"] * 100
+            x["dg"] = (x["r"] - x["r7"]) * x["Gán"] / h0["Gán"].sum()
+            x = x[x["dg"] < 0].sort_values("dg")
+            if not x.empty:
+                dong.append("Nhân viên kéo xuống: " + "; ".join(
+                    f"<b>{esc(str(r['Nhân viên']).split(' · ')[-1])}</b>"
+                    + (f" ({esc(str(r['Bưu cục']).replace('(QBI) ', ''))})" if bc == "Tất cả" else "")
+                    + f" {r['r7']:.1f}% → {r['r']:.1f}% · {fmt_int(r['Gán'])} đơn gán (<b>{r['dg']:+.2f}</b> điểm)"
+                    for _, r in x.head(3).iterrows()))
+    if not dong:
+        return ""
+    return (f"<div class='ghn-alert'><span class='a-tag tag-warn'>VÌ SAO GIẢM</span>"
+            f"%GTC ngày {ngay:%d/%m} <b>{r0:.2f}%</b>, giảm <b>{r1 - r0:.2f}</b> điểm so với {truoc:%d/%m} "
+            f"({r1:.2f}%)." + "".join(f"<br>• {x}" for x in dong)
+            + "<br><span style='font-size:12px;color:#6C757D'>Điểm đóng góp = (%GTC hôm nay − mốc so sánh) × tỷ "
+              "trọng đơn trong ngày; ca so với chính ca đó ngày trước, nhân viên so với %GTC TB 7 ngày trước của "
+              "chính người đó (sheet Năng suất nhân viên).</span></div>")
+
+
 def html_table(headers: list[str], rows: list[list[str]], caption: str = "") -> str:
     th = "".join(f"<th>{esc(h)}</th>" for h in headers)
     body = ""
@@ -5443,6 +5517,9 @@ if PAGE == "van_hanh":
             # 2.1 GTC tổng
             section("Báo cáo GTC tổng")
             period_cards(scope(M_GTC, bc_vh), b_vh, "%", True, "wavg", "%GTC", target=t_gtc_vh)
+            _nn = nguyen_nhan_gtc(bc_vh, min(pd.Timestamp(b_vh), REF_DATE))
+            if _nn:
+                st.markdown(_nn, unsafe_allow_html=True)
             cA, cB = st.columns([1.6, 1])
             with cA:
                 combo_chart(cs(M_GTC), "Sản lượng, %GTC và % gán đơn theo ngày", "Sản lượng", "% GTC", t_gtc_vh,
