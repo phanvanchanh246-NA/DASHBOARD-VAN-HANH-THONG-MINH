@@ -1668,7 +1668,7 @@ def spark_by_day(s: pd.Series):
     return list(zip(s.index, s.values))
 
 
-_BC_KEY_OF_PAGE = {"van_hanh": "bc_vh", "kinh_doanh": "bc_kd"}
+_BC_KEY_OF_PAGE = {"van_hanh": "bc_vh", "kinh_doanh": "bc_kd", "van_hanh_event": "bc_ev"}
 
 
 def _goto(page: str, tab: str | None, bc: str | None) -> None:
@@ -5043,6 +5043,9 @@ if PAGE == "tong_quan":
                         "<div class='ghn-alert ok'><span class='a-tag tag-ok'>ĐẠT KPI</span>"
                         "Mọi chỉ số đạt KPI.</div>",
                         unsafe_allow_html=True)
+
+                # NV quá tải ngày mai: điền ở cuối file vì cần hàm dự báo nhân sự khai báo phía sau.
+                _canh_bao_them = st.container()
 
                 # Tóm tắt cảnh báo nhân sự (chi tiết ở tab riêng), dùng ngưỡng đang chỉnh bên tab đó
                 hr_day_ov = hr_daily(DF_NSGTC)
@@ -8464,4 +8467,48 @@ st.markdown(
     f"text-align:center;color:{MUTED};font-size: calc(15.25px * var(--fs));font-weight:600;'>"
     f"TRUNG TÂM VẬN HÀNH - KINH DOANH — GHN &nbsp;·&nbsp; Designed by AM Phan Van Chanh</div>",
     unsafe_allow_html=True)
+# ── Cảnh báo thêm ở Tổng quan: nhân viên quá tải ngày mai ───────────────────────────────
+def canh_bao_them(bc_xem: str) -> list[dict]:
+    """Cảnh báo bổ sung cho khối "Cảnh báo — chỉ số chưa đạt KPI" (Tổng quan), theo từng bưu cục:
+    NV dự kiến quá tải ngày mai (tab Capacity - Nhân sự Cần), kèm người còn dư tải cùng bưu cục.
+    Mỗi mục: nặng (True = cần xử lý), nhãn, HTML, trang, tab, bưu cục."""
+    out = []
+    bcs = [x for x in ALL_BC if x != "Tất cả"] if bc_xem == "Tất cả" else [bc_xem]
+    # Nhân viên dự kiến quá tải ngày mai
+    ev = event_data()
+    gtc_min = parse_num(ev.get("params", {}).get("%GTC tối thiểu", "70%")) or 70.0
+    db = ev_du_bao(ev, gtc_min)
+    nv = db["nv"]
+    if not nv.empty:
+        d_mai = db["bc"]["Ngày"].min() if not db["bc"].empty else REF_DATE + pd.Timedelta(days=1)
+        for b in bcs:
+            x = nv[nv["Bưu Cục"].map(norm) == norm(b)]
+            q = x[x["Cảnh báo"].str.startswith("Quá tải")].sort_values("Tải so với ngưỡng", ascending=False)
+            if q.empty:
+                continue
+            nhan = x[x["Cảnh báo"] == "Còn dư tải"].sort_values("Tải so với ngưỡng")
+            vuot = int((q["Dự kiến gán"] - q["Ngưỡng"]).sum())
+            ds = ", ".join(f"{esc(str(r['Nhân viên']).split(' · ')[-1])} {fmt_int(r['Dự kiến gán'])}/"
+                           f"{fmt_int(r['Ngưỡng'])} đơn" for _, r in q.iterrows())
+            goi_y = (" · Chuyển bớt sang người còn dư tải: " + ", ".join(
+                f"{esc(str(r['Nhân viên']).split(' · ')[-1])} (nhận thêm ~{fmt_int(max(r['Ngưỡng'] - r['Dự kiến gán'], 0))} đơn)"
+                for _, r in nhan.head(3).iterrows()) if not nhan.empty else " · Bưu cục không còn người dư tải.")
+            out.append({"nang": len(q) >= 2, "nhan": "QUÁ TẢI MAI", "page": "van_hanh_event",
+                        "tab": "Capacity - Nhân sự Cần", "bc": b,
+                        "html": f"<b>{esc(str(b).replace('(QBI) ', ''))}</b> · <b>{len(q)} nhân viên</b> dự kiến quá tải "
+                                f"ngày {pd.Timestamp(d_mai):%d/%m}, vượt ngưỡng {fmt_int(vuot)} đơn: {ds}.{goi_y}"})
+    return out
+
+
+if PAGE == "tong_quan":
+    with _canh_bao_them:
+        try:
+            for i, v in enumerate(canh_bao_them(bc_ov)):
+                link_box(f"<div class='ghn-alert {'danger' if v['nang'] else ''}'>"
+                         f"<span class='a-tag {'tag-danger' if v['nang'] else 'tag-warn'}'>{v['nhan']}</span>"
+                         f"{v['html']}</div>", f"ovw_them_{i}", v["page"], v["tab"],
+                         v["bc"] if v["bc"] in ALL_BC else bc_ov)
+        except Exception as exc:  # noqa: BLE001  (cảnh báo thêm lỗi thì không làm hỏng cả trang)
+            note(f"Chưa tính được cảnh báo quá tải ngày mai: {type(exc).__name__}: {exc}")
+
 _man_cho.empty()      # trang đã vẽ xong: bỏ màn chờ logo
