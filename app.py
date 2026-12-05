@@ -2027,9 +2027,11 @@ def _combo_fig(g: pd.DataFrame, title, bar_name, line_name, target, gan, max_lab
     return two_row_fig(d["Ngày"], [(bar_name, d["Trọng Số"], COL_VOL)], lines, title, target, True)
 
 
-def bc_bar_chart(df: pd.DataFrame, kpi_of=None, higher_is_better=True, title="", ky: str = ""):
+def bc_bar_chart(df: pd.DataFrame, kpi_of=None, higher_is_better=True, title="", ky: str = "", key: str = ""):
     """So sánh chỉ số giữa các bưu cục — thanh ngang, mỗi bưu cục so với KPI RIÊNG của nó.
-    `kpi_of(bưu_cục)` trả KPI của bưu cục đó (None nếu không có KPI)."""
+    `kpi_of(bưu_cục)` trả KPI của bưu cục đó (None nếu không có KPI).
+    Có KPI thì cho chọn xem "Chênh so với KPI (điểm)" (mặc định: cột phân kỳ quanh 0, bưu cục tệ nhất trên cùng)
+    hoặc "Giá trị" (thanh giá trị + vạch KPI riêng). `key`: khóa riêng của nút chọn ở mỗi biểu đồ."""
     if df is None or df.empty:
         note("Chưa có dữ liệu để so sánh giữa các bưu cục.")
         return
@@ -2046,7 +2048,47 @@ def bc_bar_chart(df: pd.DataFrame, kpi_of=None, higher_is_better=True, title="",
     g["v"] = g["_p"] / g["w"]
     g["kpi"] = [kpi_of(b) if kpi_of else None for b in g["Bưu Cục"]]
     g["kpi"] = pd.to_numeric(g["kpi"], errors="coerce")
-    bc_kpi_bar(g[["Bưu Cục", "v", "kpi"]].reset_index(drop=True), title, higher_is_better, ky)
+    g = g[["Bưu Cục", "v", "kpi"]].reset_index(drop=True)
+    if key and g["kpi"].notna().any():
+        che_do = st.radio("Xem theo", ["Chênh so với KPI (điểm)", "Giá trị"], horizontal=True,
+                          key=f"cmp_{key}", label_visibility="collapsed")
+        if che_do.startswith("Chênh"):
+            bc_gap_bar(g, title, higher_is_better, ky)
+            return
+    bc_kpi_bar(g, title, higher_is_better, ky)
+
+
+def bc_gap_bar(g: pd.DataFrame, title: str, hib: bool, ky: str) -> None:
+    """Khoảng cách tới KPI RIÊNG của từng bưu cục (điểm %): dương = tốt hơn KPI (xanh), âm = kém hơn (đỏ).
+    Chỉ số càng thấp càng tốt (trả hàng) thì lấy KPI − thực tế để dấu luôn mang nghĩa tốt/xấu như nhau.
+    Bưu cục tệ nhất nằm trên cùng. `g`: Bưu Cục | v | kpi."""
+    g = g.dropna(subset=["v", "kpi"]).copy()
+    if g.empty:
+        note(f"Chưa có số liệu: {title}")
+        return
+    g["gap"] = (g["v"] - g["kpi"]) if hib else (g["kpi"] - g["v"])
+    g = g.sort_values("gap", ascending=False)        # Plotly vẽ dòng cuối lên trên: tệ nhất ở trên cùng
+    mau = [SUCCESS if x >= 0 else DANGER for x in g["gap"]]
+    m = float(g["gap"].abs().max()) or 1.0
+    fig = go.Figure(go.Bar(
+        x=g["gap"], y=g["Bưu Cục"], orientation="h", marker_color=mau,
+        text=[f"<b>{x:+.2f}</b>" for x in g["gap"]], textposition="outside", cliponaxis=False,
+        textfont=dict(size=12, color=mau),
+        customdata=np.stack([g["v"], g["kpi"]], axis=-1),
+        hovertemplate="%{y}<br>Thực tế %{customdata[0]:,.2f}% · " + kpi_ten()
+                      + " %{customdata[1]:,.2f}%<br>Chênh %{x:+.2f} điểm<extra></extra>"))
+    # cột chữ bên phải: thực tế · KPI riêng (không đè lên cột hay tên bưu cục)
+    fig.add_trace(go.Scatter(x=[m * 1.95] * len(g), y=g["Bưu Cục"], mode="text", hoverinfo="skip",
+                             text=[f"{v:,.2f}% · KPI {kpi_txt(k)}%" for v, k in zip(g["v"], g["kpi"])],
+                             textposition="middle right", cliponaxis=False, textfont=dict(size=12, color=TEXT)))
+    fig.add_vline(x=0, line_color=TEXT, line_width=1.5)
+    fig.update_xaxes(range=[-m * 1.6, m * 4.1], zeroline=False, showgrid=True,
+                     tickvals=[-m, 0, m], ticktext=[f"−{m:.1f}", "0", f"+{m:.1f}"],
+                     title_text="Điểm % so với KPI riêng (" + ("dương: vượt KPI" if hib else "dương: thấp hơn KPI, tốt")
+                                + ")")
+    fig.update_layout(title=f"{title} · chênh so với {kpi_ten()} riêng", showlegend=False,
+                      height=max(240, 70 * len(g) + 170), margin=dict(l=20, r=20, t=90, b=60), bargap=0.45)
+    plot_chart(fig, ky=ky, width="stretch")
 
 
 def bc_kpi_bar(g: pd.DataFrame, title: str, hib: bool, ky: str, fmt=lambda v: f"{v:,.2f}%",
@@ -5406,7 +5448,7 @@ if PAGE == "van_hanh":
                 combo_chart(cs(M_GTC), "Sản lượng, %GTC và % gán đơn theo ngày", "Sản lượng", "% GTC", t_gtc_vh,
                             gan_df=cs(M_GAN))
             with cB:
-                bc_bar_chart(sl(M_GTC, a_vh, b_vh), k_gtc_bc, True, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh))
+                bc_bar_chart(sl(M_GTC, a_vh, b_vh), k_gtc_bc, True, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh), key="gtc")
 
         with _sub_tab2[1]:
             # 2.2 Sản lượng và %GTC theo ca
@@ -5555,7 +5597,7 @@ if PAGE == "van_hanh":
                 combo_chart(cs(M_TTS), "Sản lượng, %GTC và % gán đơn TikTok Shop", "Sản lượng TTS", "% GTC TTS",
                             t_tts_vh, gan_df=cs(M_GAN_TTS))
             with cH:
-                bc_bar_chart(sl(M_TTS, a_vh, b_vh), k_tts_bc, True, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh))
+                bc_bar_chart(sl(M_TTS, a_vh, b_vh), k_tts_bc, True, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh), key="tts")
 
             # 2.4 ODR TTS
             section("ODR TikTok Shop — cam kết giao đúng hạn với sàn")
@@ -5570,7 +5612,7 @@ if PAGE == "van_hanh":
                 combo_chart(cs(M_OPR), "Đơn lấy thành công và %OPR TikTok Shop", "Đơn lấy thành công", "% OPR",
                             t_opr_vh, max_labels=9)
             with cP:
-                bc_bar_chart(sl(M_OPR, a_vh, b_vh), k_opr_bc, True, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh))
+                bc_bar_chart(sl(M_OPR, a_vh, b_vh), k_opr_bc, True, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh), key="opr")
 
         with _sub_tab2[3]:
             # 2.5 Trả hàng
@@ -5580,7 +5622,7 @@ if PAGE == "van_hanh":
             with cE:
                 line_chart(cs(M_TRA), "Tỷ lệ trả hàng theo ngày", DANGER, "%", t_tra_vh, hib=False)
             with cF:
-                bc_bar_chart(sl(M_TRA, a_vh, b_vh), k_tra_bc, False, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh))
+                bc_bar_chart(sl(M_TRA, a_vh, b_vh), k_tra_bc, False, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh), key="tra")
 
             # 2.6 GTB thu tiền
             section("Tỷ lệ GTB — giao thất bại nhưng thu được tiền")
