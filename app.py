@@ -8226,6 +8226,50 @@ def ev_du_bao(ev: dict, gtc_min: float) -> dict:
     return {"n0": n0, "bc": bc_df, "nv": nv, "nguon": nguon}
 
 
+def chuyen_don(nv: pd.DataFrame) -> list[str]:
+    """Gợi ý chuyển đơn ngày mai trong từng bưu cục: người quá tải (dự kiến gán > ngưỡng) chuyển phần vượt sang
+    người còn dư nhiều nhất; người nhận chỉ nhận tới 90% ngưỡng của mình. Trả các dòng HTML."""
+    out = []
+    if nv is None or nv.empty:
+        return out
+    ten = lambda r: esc(str(r["Nhân viên"]).split(" · ")[-1])   # noqa: E731
+    for bc, x in nv.groupby("Bưu Cục"):
+        x = x.dropna(subset=["Ngưỡng"])
+        qua = x[x["Dự kiến gán"] > x["Ngưỡng"]].assign(du=lambda d: d["Dự kiến gán"] - d["Ngưỡng"]) \
+            .sort_values("du", ascending=False)
+        if qua.empty:
+            continue
+        nhan = x[x["Dự kiến gán"] < x["Ngưỡng"] * 0.9].assign(con=lambda d: d["Ngưỡng"] * 0.9 - d["Dự kiến gán"]) \
+            .sort_values("con", ascending=False)
+        con = dict(zip(nhan.index, nhan["con"]))
+        da_nhan = {i: 0.0 for i in nhan.index}
+        dong = []
+        for _, q in qua.iterrows():
+            can = float(q["du"])
+            chuyen = []
+            for i in sorted(con, key=lambda k: -con[k]):
+                if can < 1:
+                    break
+                lay = min(can, con[i])
+                if lay < 1:
+                    continue
+                con[i] -= lay
+                da_nhan[i] += lay
+                can -= lay
+                r = nhan.loc[i]
+                chuyen.append(f"<b>~{fmt_int(round(lay))}</b> đơn sang <b>{ten(r)}</b> "
+                              f"({fmt_int(r['Dự kiến gán'])} → {fmt_int(r['Dự kiến gán'] + da_nhan[i])}/{fmt_int(r['Ngưỡng'])})")
+            txt = (f"<b>{ten(q)}</b> dự kiến {fmt_int(q['Dự kiến gán'])}/{fmt_int(q['Ngưỡng'])} đơn, vượt "
+                   f"<b>{fmt_int(q['du'])}</b>: " + ("chuyển " + ", ".join(chuyen) if chuyen else "không còn người dư tải"))
+            if can >= 1:
+                txt += f" · còn <b>~{fmt_int(round(can))}</b> đơn chưa có người nhận (cần thêm người hoặc chuyến 3)"
+            dong.append(txt)
+        out.append(f"<div class='ghn-alert danger'><span class='a-tag tag-danger'>CHUYỂN ĐƠN</span>"
+                   f"<b>{esc(str(bc).replace('(QBI) ', ''))}</b> · {len(qua)} người dự kiến quá tải"
+                   + "".join(f"<br>• {d}" for d in dong) + "</div>")
+    return out
+
+
 def event_page() -> None:
     ev = event_data()
     if ev["loi"]:
@@ -8288,6 +8332,14 @@ def event_page() -> None:
                 st.markdown(metric_card(tt, v, None, sub=sub, accent=acc, ky=ky_mai), unsafe_allow_html=True)
         if nvf.empty:
             return
+        # ── Danh sách hành động: chuyển đơn từ người quá tải sang người còn dư trong cùng bưu cục ──
+        st.markdown(f"<div class='card-group'>Việc cần làm cho ngày {d1:%d/%m}</div>", unsafe_allow_html=True)
+        ds_viec = chuyen_don(nvf)
+        if not ds_viec:
+            st.markdown("<div class='ghn-alert ok'><span class='a-tag tag-ok'>ỔN</span>Không có nhân viên nào dự kiến "
+                        "quá tải ngày mai.</div>", unsafe_allow_html=True)
+        for v in ds_viec:
+            st.markdown(v, unsafe_allow_html=True)
         g = nvf.sort_values("Tải so với ngưỡng", na_position="first")
         mau_cb = {"Quá tải": DANGER, "Sát ngưỡng": ACCENT, "Còn dư tải": SUCCESS}
         mau = [next((m for k, m in mau_cb.items() if c.startswith(k)), PRIMARY) for c in g["Cảnh báo"]]
@@ -8320,16 +8372,20 @@ def event_page() -> None:
                           margin=dict(l=10, r=30, t=70, b=60))
         fig.update_xaxes(range=[0, x_max * 1.55 or 1], title_text="Đơn")
         fig.update_yaxes(automargin=True, tickfont=dict(size=11))
-        plot_chart(fig, ky=ky_mai, width="stretch")
+        with st.expander(f"Biểu đồ đơn gán dự kiến từng nhân viên ({len(g)} người)", key="exp_ev_bd_nv"):
+            plot_chart(fig, ky=ky_mai, width="stretch")
         nguon = sorted({v for k, v in db["nguon"].items() if k in set(mai["Bưu Cục"])})
-        st.caption(
+        with st.expander("Cách tính dự báo ngày mai", key="exp_ev_cach_tinh"):
+            st.markdown(
             "Nhãn: đơn gán dự kiến/ngưỡng tải · cảnh báo (* là %GTC 7 ngày dưới mức tối thiểu); chạm vào cột để "
             "xem chi tiết. Dự kiến gán của một nhân viên = đơn GTB hôm nay của chính người đó (gán giao lại trên tuyến) + phần đơn "
             "nhập mới của bưu cục chia theo tỷ trọng đơn gán 7 ngày gần nhất của người đó. Ngưỡng tải = đơn gán cao "
             f"nhất 30 ngày qua mà vẫn đạt %GTC ≥ {kpi_txt(gtc_min)}% (chưa có thì lấy định mức bưu cục). "
             "Quá tải: vượt ngưỡng · Sát ngưỡng: từ 90% · Còn dư tải: dưới 60% khi bưu cục có người quá tải, nhận đơn "
             "chuyển sang. Đơn nhập ngày mai: " + ("; ".join(nguon) or "—") + ". Thử trên 40 ngày gần nhất: sai số TB "
-            "khoảng 19% mỗi người (lấy luôn số gán hôm nay: 23%).")
+            "khoảng 19% mỗi người (lấy luôn số gán hôm nay: 23%). Gợi ý chuyển đơn: người quá tải chuyển phần vượt "
+            "ngưỡng sang người cùng bưu cục còn dư nhiều nhất, người nhận được nhận tới 90% ngưỡng của mình "
+            "(không thành sát ngưỡng).")
 
     # Tab đầu: Capacity (đơn nhập thực tế + dự báo) và nhân sự cần theo từng ngày; bỏ tab Đơn nhập riêng.
     tabs_ev = ['Capacity - Nhân sự Cần', 'Nhận định AI']
@@ -8338,6 +8394,7 @@ def event_page() -> None:
 
     # ── Đơn nhập từng ngày (Capacity nhập BC) ────────────────────────────
     with t[T_NGAY]:
+        du_bao_mai(db_bc, db_nv)          # việc cần làm cho ngày mai đứng đầu trang
         cap = theo_bc(ev.get("capacity"))
         section(f"Capacity — đơn nhập bưu cục theo ngày, thực tế và dự báo · từ {a_ev:%d/%m/%Y}")
         if cap is None or cap.empty:
@@ -8419,8 +8476,8 @@ def event_page() -> None:
                      False),
                     ("%GTC", f"{tong['GTC'] / tong['Đơn gán'] * 100:,.2f}%" if tong["Đơn gán"] else "—",
                      f"{fmt_int(tong['GTC'])} đơn GTC", False),
-                    ("Lượt cảnh báo", f"{len(co_cb)}/{len(ngay_df)}",
-                     f"ngày {pd.Timestamp(n_moi):%d/%m}: " + (", ".join(
+                    ("Lượt cảnh báo (ngày × bưu cục)", f"{len(co_cb)}/{len(ngay_df)}",
+                     f"{len(co_cb)} trên {len(ngay_df)} lượt có cảnh báo · ngày {pd.Timestamp(n_moi):%d/%m}: " + (", ".join(
                          f"{b.replace('(QBI) ', '')} {c}" for b, c in zip(moi["Bưu Cục"], moi["Cảnh báo"]) if c != "Ổn")
                          or "không có cảnh báo"), False))):
                 with col:
@@ -8475,11 +8532,13 @@ def event_page() -> None:
                               range=[0, float(max(np.nanmax(x) for x in dinh)) * 1.25 or 1])
             fig2.update_xaxes(tickformat="%d/%m")
             plot_chart(fig2, width="stretch")
-            st.caption("Hàng về: Volume sheet GTC tổng · Đơn gán, GTC, NV đi giao: sheet Năng suất nhân viên · "
-                       "NV cần = hàng về ÷ hàng về mỗi NV (định mức), làm tròn lên. Ngày dự báo: hàng về dự kiến = "
-                       "đơn nhập dự báo (tab Capacity nhập BC) + đơn GTB của ngày trước (phải gán giao lại); "
-                       "cột đỏ là thiếu người so với số NV đi giao ngày mới nhất, cột xanh là đủ.")
-            du_bao_mai(db_bc, db_nv)
+            with st.expander("Cách tính nhân sự cần", key="exp_ev_ns_can"):
+                st.markdown("Hàng về: Volume sheet GTC tổng · Đơn gán, GTC, NV đi giao: sheet Năng suất nhân viên · "
+                            "NV cần = hàng về ÷ hàng về mỗi NV (định mức), làm tròn lên. Ngày dự báo: hàng về dự kiến = "
+                            "đơn nhập dự báo (tab Capacity nhập BC) + đơn GTB của ngày trước (phải gán giao lại); "
+                            "cột đỏ là thiếu người so với số NV đi giao ngày mới nhất, cột xanh là đủ. Lượt cảnh báo: "
+                            "mỗi ngày × mỗi bưu cục là một lượt; có cảnh báo khi thiếu NV so với NV cần hoặc %GTC dưới "
+                            f"{kpi_txt(gtc_min)}%.")
 
     # ── Nhận định AI ──────────────────────────────────────────────────────
     with t[T_AI]:
