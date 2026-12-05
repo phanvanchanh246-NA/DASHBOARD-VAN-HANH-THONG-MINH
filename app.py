@@ -1668,7 +1668,7 @@ def spark_by_day(s: pd.Series):
     return list(zip(s.index, s.values))
 
 
-_BC_KEY_OF_PAGE = {"van_hanh": "bc_vh", "kinh_doanh": "bc_kd", "kpi": "bc_kpi", "van_hanh_event": "bc_ev"}
+_BC_KEY_OF_PAGE = {"van_hanh": "bc_vh", "kinh_doanh": "bc_kd", "van_hanh_event": "bc_ev"}
 
 
 def _goto(page: str, tab: str | None, bc: str | None) -> None:
@@ -5041,11 +5041,10 @@ if PAGE == "tong_quan":
                 else:
                     st.markdown(
                         "<div class='ghn-alert ok'><span class='a-tag tag-ok'>ĐẠT KPI</span>"
-                        "Mọi chỉ số ngày đạt KPI.</div>",
+                        "Mọi chỉ số đạt KPI.</div>",
                         unsafe_allow_html=True)
 
-                # KPI tháng (thâm niên, doanh thu) và NV quá tải ngày mai: điền ở cuối file vì cần các hàm
-                # thâm niên / dự báo nhân sự khai báo phía sau.
+                # NV quá tải ngày mai: điền ở cuối file vì cần hàm dự báo nhân sự khai báo phía sau.
                 _canh_bao_them = st.container()
 
                 # Tóm tắt cảnh báo nhân sự (chi tiết ở tab riêng), dùng ngưỡng đang chỉnh bên tab đó
@@ -8468,43 +8467,13 @@ st.markdown(
     f"text-align:center;color:{MUTED};font-size: calc(15.25px * var(--fs));font-weight:600;'>"
     f"TRUNG TÂM VẬN HÀNH - KINH DOANH — GHN &nbsp;·&nbsp; Designed by AM Phan Van Chanh</div>",
     unsafe_allow_html=True)
-# ── Cảnh báo thêm ở Tổng quan: KPI tháng và nhân viên quá tải ngày mai ───────────────────────────────
+# ── Cảnh báo thêm ở Tổng quan: nhân viên quá tải ngày mai ───────────────────────────────
 def canh_bao_them(bc_xem: str) -> list[dict]:
     """Cảnh báo bổ sung cho khối "Cảnh báo — chỉ số chưa đạt KPI" (Tổng quan), theo từng bưu cục:
-    - KPI tháng: NV thâm niên dự báo cuối tháng (đủ 3 tháng hiện tại + người sẽ đủ trước cuối tháng) dưới KPI
-      công ty; doanh thu dự kiến cuối tháng (theo tốc độ hiện tại) dưới mục tiêu (chỉ khi xem Tất cả).
-    - NV dự kiến quá tải ngày mai (tab Capacity - Nhân sự Cần), kèm người còn dư tải cùng bưu cục.
+    NV dự kiến quá tải ngày mai (tab Capacity - Nhân sự Cần), kèm người còn dư tải cùng bưu cục.
     Mỗi mục: nặng (True = cần xử lý), nhãn, HTML, trang, tab, bưu cục."""
     out = []
     bcs = [x for x in ALL_BC if x != "Tất cả"] if bc_xem == "Tất cả" else [bc_xem]
-    cuoi = (REF_DATE + pd.offsets.MonthEnd(0)).normalize()
-    # KPI tháng: thâm niên
-    tn = tham_nien_staff(DF_LUONG_NGAY, REF_DATE.replace(day=1), REF_DATE)
-    kpi_ct = {norm(r["Bưu Cục"]): r for _, r in kpi_cty_bang(REF_DATE.month).iterrows()}
-    for b in bcs:
-        k_tn = kpi_ct.get(norm(b), {}).get("tham_nien", np.nan)
-        x = tn[tn["Bưu Cục"].map(norm) == norm(b)] if not tn.empty else tn
-        if pd.isna(k_tn) or x.empty:
-            continue
-        hien = int(x["Trên 3 tháng"].sum())
-        sap = int((~x["Trên 3 tháng"] & (x["Vào làm"] + pd.DateOffset(months=3) <= cuoi)).sum())
-        if hien + sap < k_tn:
-            out.append({"nang": True, "nhan": "KPI THÁNG", "page": "kpi", "tab": "KPI công ty", "bc": b,
-                        "html": f"<b>{esc(str(b).replace('(QBI) ', ''))}</b> · NV thâm niên trên 3 tháng "
-                                f"<b>{hien}/{fmt_int(k_tn)}</b> · dự báo cuối tháng {hien + sap}"
-                                + (f" (thêm {sap} người đủ 3 tháng)" if sap else " (không có ai sắp đủ 3 tháng)")
-                                + f" · vẫn thiếu <b>{fmt_int(k_tn - hien - sap)}</b> người."})
-    # KPI tháng: doanh thu (sheet doanh thu chỉ có cấp vùng)
-    dt = scope(M_DT, bc_xem)
-    if not dt.empty:
-        p_dt = get_period_data(dt, REF_DATE, "sum")
-        mt = kpi_target([["doanh thu"]], 0.0, bc=bc_xem, when=REF_DATE)
-        if p_dt.get("has_m") and mt > 0:
-            du_kien = p_dt["m"] / REF_DATE.day * cuoi.day
-            if du_kien < mt:
-                out.append({"nang": True, "nhan": "KPI THÁNG", "page": "kinh_doanh", "tab": "Doanh thu", "bc": bc_xem,
-                            "html": f"<b>Doanh thu</b> dự kiến cuối tháng <b>{fmt_money(du_kien)}</b> theo tốc độ hiện "
-                                    f"tại · mục tiêu {fmt_money(mt)} · thiếu <b>{fmt_money(mt - du_kien)}</b>."})
     # Nhân viên dự kiến quá tải ngày mai
     ev = event_data()
     gtc_min = parse_num(ev.get("params", {}).get("%GTC tối thiểu", "70%")) or 70.0
@@ -8540,6 +8509,6 @@ if PAGE == "tong_quan":
                          f"{v['html']}</div>", f"ovw_them_{i}", v["page"], v["tab"],
                          v["bc"] if v["bc"] in ALL_BC else bc_ov)
         except Exception as exc:  # noqa: BLE001  (cảnh báo thêm lỗi thì không làm hỏng cả trang)
-            note(f"Chưa tính được cảnh báo KPI tháng / quá tải: {type(exc).__name__}: {exc}")
+            note(f"Chưa tính được cảnh báo quá tải ngày mai: {type(exc).__name__}: {exc}")
 
 _man_cho.empty()      # trang đã vẽ xong: bỏ màn chờ logo
