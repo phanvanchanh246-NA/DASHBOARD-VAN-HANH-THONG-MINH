@@ -6154,8 +6154,8 @@ if PAGE == "canh_bao_ns":
 # TAB 4 — NĂNG SUẤT VÀ LƯƠNG
 # ═══════════════════════════════════════════════════════════════════════
 def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca_pick: str) -> None:
-    """GTC theo ca (sheet Năng suất nhân viên theo ca): ô %GTC từng ca và cả hai ca, biểu đồ %GTC từng nhân viên
-    theo ca (mỗi người một cột mỗi ca). %GTC = tổng GTC ÷ tổng đơn, không lấy trung bình các ngày."""
+    """GTC theo ca (sheet Năng suất nhân viên theo ca): ô %GTC từng ca và cả hai ca, biểu đồ sản lượng gán, GTC
+    và %GTC từng ngày (theo ca đang chọn, Tất cả ca = tổng). %GTC = tổng GTC ÷ tổng đơn, không lấy trung bình các ngày."""
     d = d.assign(_ca=d["Ca"].astype(str).str.strip(),
                  _t=pd.to_numeric(d[c_tong], errors="coerce").fillna(0),
                  _g=pd.to_numeric(d[c_gtc], errors="coerce").fillna(0))
@@ -6172,35 +6172,19 @@ def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca
             st.markdown(metric_card(ten, f"{g / t * 100:,.2f}%" if t else NO_DATA, None,
                                     sub=f"{fmt_int(g)} GTC / {fmt_int(t)} đơn · {x[c_nv].map(staff_id).nunique()} NV",
                                     ky=ky, accent=ten.startswith("%GTC cả")), unsafe_allow_html=True)
-    nv = (d.assign(MaNV=d[c_nv].map(staff_id))
-          .groupby(["MaNV", "_ca"]).agg(t=("_t", "sum"), g=("_g", "sum")).reset_index())
-    nv["r"] = nv["g"] / nv["t"] * 100
-    ten = d.assign(MaNV=d[c_nv].map(staff_id)).groupby("MaNV")[c_nv].last().map(staff_label)
-    # sắp theo %GTC của ca đang lọc (cả ngày nếu Tất cả ca), thấp nhất ở dưới cùng
-    tong = nv.groupby("MaNV")[["t", "g"]].sum()
-    khoa = (nv[nv["_ca"] == ca_pick].set_index("MaNV")["r"] if ca_pick in ca_ds
-            else tong["g"] / tong["t"] * 100).reindex(tong.index).fillna(-1)
-    thu_tu = khoa.sort_values().index.tolist()
-    fig = go.Figure()
-    for c in ca_ds:
-        x = nv[nv["_ca"] == c].set_index("MaNV").reindex(thu_tu)
-        fig.add_trace(go.Bar(
-            y=[esc(ten.get(m, m)) for m in thu_tu], x=x["r"], orientation="h", name=c, marker_color=mau_ca[c],
-            opacity=1 if ca_pick in ("Tất cả ca", c) else 0.35,
-            text=[f"{v:.1f}%" if pd.notna(v) else "" for v in x["r"]], textposition="outside", cliponaxis=False,
-            textfont=dict(size=10),
-            customdata=np.stack([x["g"].fillna(0), x["t"].fillna(0)], axis=-1),
-            hovertemplate="%{y}<br>" + c + " %{x:.2f}% · %{customdata[0]:,.0f}/%{customdata[1]:,.0f} đơn<extra></extra>"))
-    fig.add_vline(x=80, line_color=KPI_LINE["color"], line_dash="dash")
-    fig.update_layout(barmode="group", height=max(380, 34 * len(thu_tu) + 160), bargap=0.25, bargroupgap=0.05,
-                      title="%GTC từng nhân viên theo ca (vạch: mục tiêu 80%)",
-                      legend=dict(orientation="h", y=-0.06 if len(thu_tu) > 15 else -0.15),
-                      margin=dict(l=10, r=40, t=80, b=60))
-    fig.update_xaxes(range=[0, 112], ticksuffix="%")
-    fig.update_yaxes(automargin=True, tickfont=dict(size=11))
-    plot_chart(fig, ky=ky, width="stretch")
-    st.caption("Nguồn: sheet Năng suất nhân viên theo ca (Tổng đơn, Tổng đơn GTC từng ca). Sắp theo %GTC của ca đang "
-               "chọn ở bộ lọc Ca (Tất cả ca: theo cả ngày), thấp nhất ở dưới.")
+    # Sản lượng gán, sản lượng GTC (cột) và %GTC (đường) từng ngày: theo ca đang chọn, Tất cả ca = tổng các ca
+    x = d if ca_pick not in ca_ds else d[d["_ca"] == ca_pick]
+    ng = x.groupby("Ngày").agg(t=("_t", "sum"), g=("_g", "sum")).reset_index()
+    ng["r"] = ng["g"] / ng["t"] * 100
+    ten_ca = "tổng các ca" if ca_pick not in ca_ds else ca_pick
+    mau_r = mau_ca.get(ca_pick, PRIMARY)
+    fig = two_row_fig(ng["Ngày"], [("Sản lượng gán", ng["t"], COL_VOL), ("Sản lượng GTC", ng["g"], PRIMARY)],
+                      [("%GTC", ng["r"], mau_r, "circle")], f"Sản lượng gán, GTC và %GTC từng ngày · {ten_ca}", 80.0)
+    plot_chart(fig, width="stretch")
+    st.caption("Nguồn: sheet Năng suất nhân viên theo ca. Sản lượng gán = Tổng đơn, sản lượng GTC = Tổng đơn GTC, "
+               "%GTC = GTC ÷ gán của "
+               + ("cả hai ca cộng lại" if ca_pick not in ca_ds else ca_pick) + " (mọi nhân viên trong bộ lọc); "
+               "đường đứt là mục tiêu 80%.")
 
 
 if PAGE == "nang_suat":
