@@ -2498,6 +2498,117 @@ def render_rank_image(rows: pd.DataFrame, title: str, subtitle: str, footer: str
 
 
 
+def render_rank_image_ca(rows: pd.DataFrame, ca_ds: list[str], title: str, subtitle: str, footer: str,
+                         ca_chon: str | None = None, threshold: float = 80.0) -> bytes:
+    """Ảnh bảng xếp hạng có cột THEO CA và cột TỔNG.
+    `rows`: Hạng, Nhân viên, rồi mỗi ca c trong `ca_ds` ba cột f"{c}_gan", f"{c}_gtc", f"{c}_pct" (NaN = không làm ca đó),
+    và Tổng: "T_gan", "T_gtc", "T_pct". `ca_chon`: ca đang lọc (cột đó tô nền nhạt)."""
+    S = 2
+    n_ca = len(ca_ds)
+    W, PAD = (1240 + 190 * n_ca) * S, 40 * S
+    HEAD_H, TH_H, ROW_H, FOOT_H = 170 * S, 92 * S, 72 * S, 70 * S
+    n = len(rows)
+    H = HEAD_H + 24 * S + TH_H + ROW_H * n + FOOT_H
+    c_primary, c_accent = _rgb(PRIMARY), _rgb(ACCENT)
+    c_text, c_muted, c_line = _rgb(TEXT), _rgb(MUTED), _rgb(LINE)
+    c_ok, c_zebra, c_cam = _rgb(SUCCESS), (247, 250, 252), (184, 98, 0)
+    img = Image.new("RGB", (W, H), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    f_th, f_th2 = _font(True, 20 * S), _font(True, 17 * S)
+    f_td, f_tdb, f_sub = _font(False, 25 * S), _font(True, 25 * S), _font(False, 18 * S)
+    f_small = _font(False, 21 * S)
+
+    def fit(t, f, max_w):
+        if d.textlength(t, font=f) <= max_w:
+            return t
+        while t and d.textlength(t + "…", font=f) > max_w:
+            t = t[:-1]
+        return t + "…"
+
+    _draw_header(img, d, W, title, subtitle, S, HEAD_H)
+    # ── vị trí cột ──
+    x_rank, x_name = PAD + 14 * S, PAD + 110 * S
+    ca_w = 190 * S
+    x_ca0 = x_name + 400 * S                         # mép trái cột ca đầu tiên
+    ca_cx = [x_ca0 + ca_w * i + ca_w // 2 for i in range(n_ca)]
+    x_t0 = x_ca0 + ca_w * n_ca + 20 * S              # mép trái nhóm Tổng
+    r_gan, r_gtc = x_t0 + 120 * S, x_t0 + 250 * S
+    x_bar, bar_w = x_t0 + 275 * S, 120 * S
+    r_pct = x_t0 + 510 * S
+    px1 = W - PAD - 14 * S
+
+    y0 = HEAD_H + 24 * S
+    d.rectangle([PAD, y0, W - PAD, y0 + TH_H], fill=(232, 243, 250))
+    # nền cột ca đang lọc (cả phần tiêu đề và dữ liệu)
+    if ca_chon in ca_ds:
+        i = ca_ds.index(ca_chon)
+        d.rectangle([x_ca0 + ca_w * i, y0, x_ca0 + ca_w * (i + 1), y0 + TH_H], fill=(214, 233, 246))
+    y_g, y_c = y0 + 26 * S, y0 + 64 * S               # hàng nhóm / hàng tên cột
+    d.text((x_rank, y_c), "HẠNG", font=f_th, fill=c_primary, anchor="lm")
+    d.text((x_name, y_c), "NHÂN VIÊN", font=f_th, fill=c_primary, anchor="lm")
+    d.text(((x_ca0 + x_ca0 + ca_w * n_ca) // 2, y_g), "THEO CA  (%GTC · GTC/gán)", font=f_th2, fill=c_muted,
+           anchor="mm")
+    d.line([x_ca0 + 10 * S, y_g + 14 * S, x_ca0 + ca_w * n_ca - 10 * S, y_g + 14 * S], fill=c_primary, width=S)
+    for c, cx in zip(ca_ds, ca_cx):
+        d.text((cx, y_c), c, font=f_th, fill=c_primary, anchor="mm")
+    d.text(((x_t0 + px1) // 2, y_g), "TỔNG", font=f_th2, fill=c_muted, anchor="mm")
+    d.line([x_t0, y_g + 14 * S, px1, y_g + 14 * S], fill=c_primary, width=S)
+    d.text((r_gan, y_c), "ĐƠN GÁN", font=f_th, fill=c_primary, anchor="rm")
+    d.text((r_gtc, y_c), "ĐƠN GTC", font=f_th, fill=c_primary, anchor="rm")
+    d.text((x_bar, y_c), "%GTC", font=f_th, fill=c_primary, anchor="lm")
+    d.text((px1, y_c), f"≥ {threshold:.0f}%", font=f_th, fill=c_primary, anchor="rm")
+    y = y0 + TH_H
+    for k, r in enumerate(rows.to_dict("records")):
+        rank_no = int(r["Hạng"])
+        top = rank_no in MEDAL_RGB
+        bg = MEDAL_BG[rank_no] if top else (c_zebra if k % 2 else (255, 255, 255))
+        d.rectangle([PAD, y, W - PAD, y + ROW_H], fill=bg)
+        if ca_chon in ca_ds:
+            i = ca_ds.index(ca_chon)
+            d.rectangle([x_ca0 + ca_w * i, y, x_ca0 + ca_w * (i + 1), y + ROW_H],
+                        fill=tuple(max(0, v - 10) for v in bg))
+        d.line([PAD, y + ROW_H, W - PAD, y + ROW_H], fill=c_line, width=S)
+        cy = y + ROW_H // 2
+        if top:
+            rad = 21 * S
+            cx = x_rank + rad
+            d.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=MEDAL_RGB[rank_no])
+            d.text((cx, cy), str(rank_no), font=f_tdb, fill=(255, 255, 255), anchor="mm")
+        else:
+            d.text((x_rank + 21 * S, cy), str(rank_no), font=f_td, fill=c_muted, anchor="mm")
+        d.text((x_name, cy), fit(str(r["Nhân viên"]), f_tdb if top else f_td, x_ca0 - x_name - 16 * S),
+               font=f_tdb if top else f_td, fill=c_text, anchor="lm")
+        for c, cx in zip(ca_ds, ca_cx):
+            pct = r.get(f"{c}_pct")
+            if pct is None or pd.isna(pct):
+                d.text((cx, cy), "—", font=f_td, fill=c_muted, anchor="mm")
+                continue
+            d.text((cx, cy - 11 * S), f"{pct:.1f}%", font=f_tdb, fill=c_ok if pct >= threshold else c_cam, anchor="mm")
+            d.text((cx, cy + 16 * S), f"{fmt_int(r[f'{c}_gtc'])}/{fmt_int(r[f'{c}_gan'])}", font=f_sub,
+                   fill=c_muted, anchor="mm")
+        d.text((r_gan, cy), fmt_int(r["T_gan"]), font=f_td, fill=c_text, anchor="rm")
+        d.text((r_gtc, cy), fmt_int(r["T_gtc"]), font=f_td, fill=c_text, anchor="rm")
+        pct = float(r["T_pct"])
+        passed = pct >= threshold
+        bh = 14 * S
+        d.rounded_rectangle([x_bar, cy - bh // 2, x_bar + bar_w, cy + bh // 2], radius=bh // 2, fill=(233, 236, 239))
+        fill_w = max(bh, round(bar_w * min(max(pct, 0.0), 100.0) / 100.0))
+        d.rounded_rectangle([x_bar, cy - bh // 2, x_bar + fill_w, cy + bh // 2], radius=bh // 2,
+                            fill=c_ok if passed else c_accent)
+        d.text((r_pct, cy), f"{pct:.2f}%", font=f_tdb, fill=c_ok if passed else c_text, anchor="rm")
+        pw, ph = 80 * S, 36 * S
+        d.rounded_rectangle([px1 - pw, cy - ph // 2, px1, cy + ph // 2], radius=ph // 2,
+                            fill=c_ok if passed else (233, 236, 239))
+        d.text((px1 - pw // 2, cy), "Đạt" if passed else "Chưa", font=_font(True, 21 * S),
+               fill=(255, 255, 255) if passed else c_muted, anchor="mm")
+        y += ROW_H
+    d.text((PAD, y + FOOT_H // 2), footer, font=f_small, fill=c_muted, anchor="lm")
+    d.rectangle([PAD, y + FOOT_H - 4 * S, W - PAD, y + FOOT_H - 1 * S], fill=c_primary)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", compress_level=6)
+    return buf.getvalue()
+
+
 @img_cache
 def render_podium_image(cards: list, title: str, subtitle: str, footer: str) -> bytes:
     """Ảnh vinh danh top 3. Mỗi phần tử `cards`: dict(rank, name, pct, prize, detail)."""
@@ -6477,8 +6588,35 @@ if PAGE == "nang_suat":
                     "Đơn GTC": pd.to_numeric(rank[col_gtc], errors="coerce").fillna(0),
                     "%GTC": rank["%GTC"],
                 }).head(top_n)
+                # Cột theo ca + cột tổng (sheet Năng suất nhân viên theo ca; tổng = cộng các ca)
+                ca_anh = pd.DataFrame()
+                if co_ca and not CA_rng.empty:
+                    _c = CA_rng.assign(MaNV=CA_rng[c_nv_ca].map(staff_id), _ca=CA_rng["Ca"].astype(str).str.strip(),
+                                       _t=pd.to_numeric(CA_rng[c_tong_ca], errors="coerce").fillna(0),
+                                       _g=pd.to_numeric(CA_rng[c_gtc_ca], errors="coerce").fillna(0))
+                    _p = _c.groupby(["MaNV", "_ca"])[["_t", "_g"]].sum()
+                    ca_anh = img_rows[["Hạng", "Nhân viên"]].assign(MaNV=img_rows["Nhân viên"].map(staff_id))
+                    for _ca in ca_list:
+                        _x = _p.xs(_ca, level="_ca") if _ca in _p.index.get_level_values("_ca") else pd.DataFrame(
+                            columns=["_t", "_g"])
+                        ca_anh[f"{_ca}_gan"] = ca_anh["MaNV"].map(_x["_t"])
+                        ca_anh[f"{_ca}_gtc"] = ca_anh["MaNV"].map(_x["_g"])
+                        ca_anh[f"{_ca}_pct"] = ca_anh[f"{_ca}_gtc"] / ca_anh[f"{_ca}_gan"].where(ca_anh[f"{_ca}_gan"] > 0) * 100
+                    _tg = _c.groupby("MaNV")[["_t", "_g"]].sum()
+                    ca_anh["T_gan"] = ca_anh["MaNV"].map(_tg["_t"]).fillna(0)
+                    ca_anh["T_gtc"] = ca_anh["MaNV"].map(_tg["_g"]).fillna(0)
+                    ca_anh["T_pct"] = (ca_anh["T_gtc"] / ca_anh["T_gan"].where(ca_anh["T_gan"] > 0) * 100).fillna(0)
+                    ca_anh["Nhân viên"] = ca_anh["Nhân viên"].map(staff_label)
+
                 def png() -> bytes:
                     """Vẽ ảnh bảng xếp hạng — chỉ chạy khi cần (bấm tải, xem trước hoặc gửi), không vẽ mỗi lần mở tab."""
+                    if not ca_anh.empty:
+                        return render_rank_image_ca(
+                            ca_anh, ca_list, "BẢNG XẾP HẠNG NHÂN VIÊN THEO %GTC" + ca_txt.upper(),
+                            f"{a_ns:%d/%m/%Y} – {b_ns:%d/%m/%Y}  ·  Bưu cục: {bc_ns}  ·  xếp theo "
+                            + ("tổng các ca" if ca_pick == "Tất cả ca" else ca_pick),
+                            f"Mục tiêu: %GTC ≥ 80%  ·  {len(ca_anh)}/{len(rank)} nhân viên  ·  "
+                            f"Dữ liệu đến {REF_DATE:%d/%m/%Y}", None if ca_pick == "Tất cả ca" else ca_pick)
                     return render_rank_image(
                         img_rows, "BẢNG XẾP HẠNG NHÂN VIÊN THEO %GTC" + ca_txt.replace(" · ", " · ").upper(),
                         f"{a_ns:%d/%m/%Y} – {b_ns:%d/%m/%Y}  ·  Bưu cục: {bc_ns}" + ca_txt,
