@@ -2501,7 +2501,8 @@ def render_rank_image(rows: pd.DataFrame, title: str, subtitle: str, footer: str
 
 
 # Xếp loại %GTC 4 bậc (bảng xếp hạng + ảnh): thay Đạt/Chưa để người chưa tới 80% vẫn thấy bậc kế tiếp cần lên.
-XEP_LOAI = [(90.0, "Xuất sắc", "#7048E8"), (85.0, "Tốt", "#1B7F3B"), (80.0, "Đạt", "#40C057"), (-1e9, "Cố lên", "#F08C00")]
+XEP_LOAI = [(90.0, "Xuất sắc", "#7048E8"), (80.0, "Đạt", "#2B8A3E"), (70.0, "Cố lên", "#F08C00"),
+            (-1e9, "Cảnh báo", "#DC3545")]
 BUT_PHA_TOP = 3           # số người tăng %GTC nhiều nhất so với kỳ trước được gắn nhãn "⬆ Bứt phá"
 
 
@@ -6592,8 +6593,8 @@ if PAGE == "nang_suat":
                                  height=min(38 + 35 * len(bang) + 3, 720))
                     st.caption(f"Xếp theo {'tổng các ca' if ca_pick == 'Tất cả ca' else ca_pick}. Cột theo ca và "
                                "Tổng lấy từ sheet Năng suất nhân viên theo ca (Tổng = cộng các ca); ô – là không "
-                               "làm ca đó. Xếp loại theo %GTC dùng để xếp hạng: ● Xuất sắc ≥ 90% · ● Tốt 85–90% · "
-                               "● Đạt 80–85% · ● Cố lên < 80%. ⬆ Bứt phá: "
+                               "làm ca đó. Xếp loại theo %GTC dùng để xếp hạng: ● Xuất sắc ≥ 90% · "
+                               "● Đạt 80–90% · ● Cố lên 70–80% · ● Cảnh báo < 70%. ⬆ Bứt phá: "
                                f"{BUT_PHA_TOP} người tăng %GTC nhiều nhất (điểm %) so với {_n_ngay} ngày liền trước "
                                f"({_pa:%d/%m} – {_pb:%d/%m}).")
                 else:
@@ -6624,7 +6625,7 @@ if PAGE == "nang_suat":
                             ca_anh, ca_list, "BẢNG XẾP HẠNG NHÂN VIÊN THEO %GTC" + ca_txt.upper(),
                             f"{a_ns:%d/%m/%Y} – {b_ns:%d/%m/%Y}  ·  Bưu cục: {bc_ns}  ·  xếp theo "
                             + ("tổng các ca" if ca_pick == "Tất cả ca" else ca_pick),
-                            "Xếp loại: Xuất sắc ≥ 90% · Tốt 85–90% · Đạt 80–85% · Cố lên < 80%  ·  Bứt phá: tăng "
+                            "Xếp loại: Xuất sắc ≥ 90% · Đạt 80–90% · Cố lên 70–80% · Cảnh báo < 70%  ·  Bứt phá: tăng "
                             f"%GTC nhiều nhất so với {_n_ngay} ngày trước  ·  {len(ca_anh)}/{len(rank)} nhân viên  ·  "
                             f"Dữ liệu đến {REF_DATE:%d/%m/%Y}", None if ca_pick == "Tất cả ca" else ca_pick)
                     return render_rank_image(
