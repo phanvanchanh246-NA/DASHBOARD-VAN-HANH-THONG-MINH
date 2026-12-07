@@ -4952,6 +4952,7 @@ DEFAULT_N1 = clamp(YESTERDAY_VN)
 # Mặc định 7 ngày gần nhất theo giờ Việt Nam: từ N-7 đến N-1.
 # Kẹp lại trong khoảng ngày thực có trong dữ liệu để st.date_input không báo lỗi.
 QUICK_OPTIONS = ["Ngày", "Tuần", "Tháng"]   # bộ lọc "Chọn nhanh" của tab Vận hành, Kinh doanh
+QUICK_LUONG = ["Theo bộ lọc", "Ngày", "Tuần", "Tháng"]   # Chọn nhanh của tab Lương (trang Năng suất & Lương)
 DEFAULT_7D_END = clamp(YESTERDAY_VN)
 DEFAULT_7D_START = clamp(YESTERDAY_VN - timedelta(days=6))
 if DEFAULT_7D_START > DEFAULT_7D_END:
@@ -6460,12 +6461,27 @@ if PAGE == "nang_suat":
                     'Năng Suất Nhân viên', 'Nhận định AI']
         _sub_tab4 = st.tabs(_tabs_ns, key="tabs_ns", default=goto_tab("nang_suat", _tabs_ns))
         with _sub_tab4[0]:
+            # Chọn nhanh riêng cho tab Lương: Ngày / Tuần / Tháng thay khoảng ngày ở bộ lọc trên cho riêng tab này.
+            q1, q2 = st.columns([1.6, 2])
+            with q1:
+                quick_ln = st.radio("Chọn nhanh", QUICK_LUONG, horizontal=True, key="quick_ln",
+                                    help="Theo bộ lọc: dùng Khoảng ngày ở trên. Ngày: ngày có số liệu mới nhất. "
+                                         "Tuần / Tháng: từ đầu tuần / đầu tháng tới ngày có số liệu mới nhất.")
+            _ln_max = (min(REF_DATE, DF_LUONG_NGAY["Ngày"].max())
+                       if not DF_LUONG_NGAY.empty and "Ngày" in DF_LUONG_NGAY.columns else REF_DATE)
+            a_ln, b_ln = {"Ngày": (_ln_max, _ln_max),
+                          "Tuần": (_ln_max - timedelta(days=_ln_max.weekday()), _ln_max),
+                          "Tháng": (_ln_max.replace(day=1), _ln_max)}.get(quick_ln, (a_ns, b_ns))
+            if quick_ln != QUICK_LUONG[0]:
+                with q2:
+                    st.caption(f"Tab Lương đang xem {fmt_ky(a_ln, b_ln)} (bộ lọc Khoảng ngày ở trên không áp dụng "
+                               "cho tab này).")
             # cả bưu cục (không lọc nhân viên): để biểu đồ tương quan đặt nhân viên đang chọn cạnh đồng nghiệp
             _ln_bc = DF_LUONG_NGAY if bc_ns == "Tất cả" else DF_LUONG_NGAY[
                 DF_LUONG_NGAY["Bưu Cục"].map(norm) == norm(bc_ns)] if not DF_LUONG_NGAY.empty else DF_LUONG_NGAY
-            luong_tab(cut(filter_staff(DF_LUONG_NGAY, nv_col_ln), a_ns, b_ns), a_ns, b_ns,
-                      bc_ns == "Tất cả", cut(filter_staff(DF_LUONG_NGAY, nv_col_ln), *cung_ky(a_ns, b_ns)),
-                      mot_nv=nv_ns != "Tất cả", LN_bc=cut(_ln_bc, a_ns, b_ns),
+            luong_tab(cut(filter_staff(DF_LUONG_NGAY, nv_col_ln), a_ln, b_ln), a_ln, b_ln,
+                      bc_ns == "Tất cả", cut(filter_staff(DF_LUONG_NGAY, nv_col_ln), *cung_ky(a_ln, b_ln)),
+                      mot_nv=nv_ns != "Tất cả", LN_bc=cut(_ln_bc, a_ln, b_ln),
                       nv_chon=nv_ns if nv_ns != "Tất cả" else None)
 
         with _sub_tab4[1]:
