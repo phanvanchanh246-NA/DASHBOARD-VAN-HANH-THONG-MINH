@@ -617,6 +617,8 @@ h1, h2, h3, h4 {{
 .kpi-chip {{ display: inline-block; font-size: calc(13px * var(--fs)); font-weight: 800; padding: 2px 10px;
             border-radius: 12px; background: #F1F3F5; color: {MUTED}; }}
 .kpi-chip.ok {{ background: #E8F6EC; color: {SUCCESS}; }}
+.metric-card .m-ss {{ font-size: calc(12.5px * var(--fs)); font-weight: 600; color: {TEXT}; line-height: 1.55;
+                     margin-top: 8px; padding-top: 6px; border-top: 1px dashed {LINE}; }}
 .kpi-dich {{ font-size: calc(13px * var(--fs)); font-weight: 700; color: {PRIMARY}; margin-top: 8px; line-height: 1.35; }}
 .kpi-chip.bad {{ background: #FDECEE; color: {DANGER}; }}
 .metric-card .m-spark {{ display: block; width: 100%; height: 36px; margin-top: 8px; overflow: visible; }}
@@ -2594,7 +2596,7 @@ def render_rank_image_ca(rows: pd.DataFrame, ca_ds: list[str], title: str, subti
             d.text((r3, cy), f"{pct:.1f}%" if i < n_ca else f"{pct:.2f}%", font=f_tdb,
                    fill=c_ok if dat else (c_cam if i < n_ca else c_text), anchor="rm")
         pct = float(r["T_pct"])
-        passed = pct >= threshold
+        passed = float(r.get("dat_pct", pct)) >= threshold      # Đạt/Chưa theo %GTC dùng để xếp hạng
         bh = 14 * S
         d.rounded_rectangle([x_bar, cy - bh // 2, x_bar + w_bar, cy + bh // 2], radius=bh // 2, fill=(233, 236, 239))
         fill_w = max(bh, round(w_bar * min(max(pct, 0.0), 100.0) / 100.0))
@@ -6321,26 +6323,43 @@ def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca
     section(f"GTC theo ca · {ky}")
     ca_ds = sorted(d["_ca"].unique())
     mau_ca = {c: [CAT[0], CAT[3], CAT[5]][i % 3] for i, c in enumerate(ca_ds)}
-    o = [(f"%GTC {c}", d[d["_ca"] == c]) for c in ca_ds] + [("%GTC cả ngày (các ca)", d)]
-    for col, (ten, x) in zip(st.columns(len(o)), o):
+    o = [(f"%GTC {c}", d[d["_ca"] == c], c) for c in ca_ds] + [("%GTC cả ngày (các ca)", d, None)]
+    co_ss = d_all is not None and not d_all.empty and ref is not None
+
+    def so_sanh(ca) -> str:
+        """Dòng chữ so với N-1, W-1, M-1 (tính đến `ref`, kỳ trước cùng số ngày): %GTC (điểm) và sản lượng GTC (đơn)."""
+        p_r = get_period_data(ca_khung(d_all, c_tong, c_gtc, ca, "pct"), ref)
+        p_g = get_period_data(ca_khung(d_all, c_tong, c_gtc, ca, "gtc"), ref, "sum")
+
+        def mt(v, dv):
+            if abs(v) < 1e-9:
+                return f"<span style='color:{MUTED}'>= 0 {dv}</span>"
+            mau = SUCCESS if v > 0 else DANGER
+            so = f"{abs(v):,.2f}" if dv == "điểm" else fmt_int(abs(v))
+            return f"<span style='color:{mau}'>{'▲' if v > 0 else '▼'} {so} {dv}</span>"
+        dong = []
+        for k, ten_k in (("n", "N-1"), ("w", "W-1"), ("m", "M-1")):
+            if not (p_r[f"has_{k}"] and p_r[f"has_{k}1"]):
+                dong.append(f"<b>{ten_k}</b>: <span style='color:{MUTED}'>chưa có số kỳ trước</span>")
+                continue
+            dong.append(f"<b>{ten_k}</b>: %GTC {mt(p_r[k] - p_r[k + '1'], 'điểm')} · GTC "
+                        f"{mt(p_g[k] - p_g[k + '1'], 'đơn')}")
+        return ("<div class='m-ss'>" + "<br>".join(dong) + "</div>")
+
+    for col, (ten, x, ca) in zip(st.columns(len(o)), o):
         t, g = float(x["_t"].sum()), float(x["_g"].sum())
+        html = metric_card(ten, f"{g / t * 100:,.2f}%" if t else NO_DATA, None,
+                           sub=f"{fmt_int(g)} GTC / {fmt_int(t)} đơn · {x[c_nv].map(staff_id).nunique()} NV",
+                           ky=ky, accent=ten.startswith("%GTC cả"))
+        if co_ss:       # chèn dòng so sánh vào cuối ô (trước thẻ đóng của ô)
+            html = html[:html.rfind("</div>")] + so_sanh(ca) + "</div>"
         with col:
-            st.markdown(metric_card(ten, f"{g / t * 100:,.2f}%" if t else NO_DATA, None,
-                                    sub=f"{fmt_int(g)} GTC / {fmt_int(t)} đơn · {x[c_nv].map(staff_id).nunique()} NV",
-                                    ky=ky, accent=ten.startswith("%GTC cả")), unsafe_allow_html=True)
-    # So sánh N-1 / W-1 / M-1 theo ca đang chọn (Tất cả ca = tổng), và cảnh báo ca nào giảm
-    if d_all is not None and not d_all.empty and ref is not None:
+            st.markdown(html, unsafe_allow_html=True)
+    if co_ss:
+        st.caption(f"So với kỳ trước tính đến {pd.Timestamp(ref):%d/%m/%Y}: N-1 = ngày trước, W-1 / M-1 = cùng số "
+                   "ngày của tuần / tháng trước. %GTC tính theo điểm %, GTC theo số đơn.")
+        # cảnh báo ca nào giảm (theo ca đang chọn; Tất cả ca = từng ca)
         ca_so = ca_pick if ca_pick in ca_ds else None
-        ten_so = ca_pick if ca_so else "tổng các ca"
-        st.markdown(f"<div class='card-group'>So với kỳ trước · {esc(ten_so)}</div>", unsafe_allow_html=True)
-        _KPI_TEN[0] = "Mục tiêu"          # mốc 80% là mục tiêu %GTC nhân viên, không phải KPI vận hành
-        try:
-            period_cards(ca_khung(d_all, c_tong, c_gtc, ca_so, "pct"), ref, "%", True, "wavg", f"%GTC {ten_so}",
-                         target=80.0)
-        finally:
-            _KPI_TEN[0] = "KPI vận hành"
-        period_cards(ca_khung(d_all, c_tong, c_gtc, ca_so, "gtc"), ref, "đơn", True, "sum",
-                     f"Sản lượng GTC {ten_so}")
         st.markdown(ca_canh_bao(d_all, c_tong, c_gtc, [ca_so] if ca_so else ca_ds, ref), unsafe_allow_html=True)
 
     # Sản lượng gán, sản lượng GTC (cột) và %GTC (đường) từng ngày: theo ca đang chọn, Tất cả ca = tổng các ca
@@ -6574,12 +6593,56 @@ if PAGE == "nang_suat":
                 rank.insert(0, "Hạng", [f"{medals[i]} {i+1}" if i < 3 else str(i + 1)
                                         for i in range(len(rank))])
                 rank["Mục tiêu (≥80%)"] = np.where(rank["%GTC"] >= 80, "Đạt", "Chưa")
-                st.dataframe(rank, width="stretch", hide_index=True,
-                             column_config={
-                                 col_gan: st.column_config.NumberColumn("Đơn gán", format="%,d"),
-                                 col_gtc: st.column_config.NumberColumn("Đơn GTC", format="%,d"),
-                                 "%GTC": st.column_config.ProgressColumn("%GTC", format="%.2f%%",
-                                                                         min_value=0, max_value=100)})
+                # Cột theo ca + cột tổng (sheet Năng suất nhân viên theo ca; tổng = cộng các ca), cho mọi người
+                # trong bảng xếp hạng: dùng chung cho bảng trên trang và ảnh bảng xếp hạng.
+                ca_full = pd.DataFrame()
+                if co_ca and not CA_rng.empty:
+                    _c = CA_rng.assign(MaNV=CA_rng[c_nv_ca].map(staff_id), _ca=CA_rng["Ca"].astype(str).str.strip(),
+                                       _t=pd.to_numeric(CA_rng[c_tong_ca], errors="coerce").fillna(0),
+                                       _g=pd.to_numeric(CA_rng[c_gtc_ca], errors="coerce").fillna(0))
+                    _p = _c.groupby(["MaNV", "_ca"])[["_t", "_g"]].sum()
+                    ca_full = pd.DataFrame({"Hạng": range(1, len(rank) + 1),
+                                            "Nhân viên": rank[nv_col_gtc].astype(str).map(staff_label),
+                                            "MaNV": rank[nv_col_gtc].map(staff_id)})
+                    for _ca in ca_list:
+                        _x = (_p.xs(_ca, level="_ca") if _ca in _p.index.get_level_values("_ca")
+                              else pd.DataFrame(columns=["_t", "_g"]))
+                        ca_full[f"{_ca}_gan"] = ca_full["MaNV"].map(_x["_t"])
+                        ca_full[f"{_ca}_gtc"] = ca_full["MaNV"].map(_x["_g"])
+                        ca_full[f"{_ca}_pct"] = (ca_full[f"{_ca}_gtc"]
+                                                 / ca_full[f"{_ca}_gan"].where(ca_full[f"{_ca}_gan"] > 0) * 100)
+                    _tg = _c.groupby("MaNV")[["_t", "_g"]].sum()
+                    ca_full["T_gan"] = ca_full["MaNV"].map(_tg["_t"]).fillna(0)
+                    ca_full["T_gtc"] = ca_full["MaNV"].map(_tg["_g"]).fillna(0)
+                    ca_full["T_pct"] = (ca_full["T_gtc"] / ca_full["T_gan"].where(ca_full["T_gan"] > 0) * 100).fillna(0)
+                    ca_full["dat_pct"] = rank["%GTC"].to_numpy()      # %GTC dùng để xếp hạng (ca đang lọc / cả ngày)
+                if not ca_full.empty:
+                    bang = pd.DataFrame({"Hạng": rank["Hạng"], "Nhân viên": ca_full["Nhân viên"]})
+                    cfg = {"Hạng": st.column_config.TextColumn("Hạng", pinned=True, width="small"),
+                           "Nhân viên": st.column_config.TextColumn("Nhân viên", pinned=True)}
+                    for _ca in ca_list + ["T"]:
+                        ten_n = "Tổng" if _ca == "T" else _ca
+                        bang[f"{ten_n} · Gán"] = ca_full[f"{_ca}_gan"]
+                        bang[f"{ten_n} · GTC"] = ca_full[f"{_ca}_gtc"]
+                        bang[f"{ten_n} · %GTC"] = ca_full[f"{_ca}_pct"]
+                        cfg[f"{ten_n} · Gán"] = st.column_config.NumberColumn(format="%,d")
+                        cfg[f"{ten_n} · GTC"] = st.column_config.NumberColumn(format="%,d")
+                        cfg[f"{ten_n} · %GTC"] = (st.column_config.ProgressColumn(format="%.2f%%", min_value=0,
+                                                                                  max_value=100) if _ca == "T" else
+                                                  st.column_config.NumberColumn(format="%.1f%%"))
+                    bang["Mục tiêu (≥80%)"] = rank["Mục tiêu (≥80%)"]
+                    st.dataframe(bang, width="stretch", hide_index=True, column_config=cfg,
+                                 height=min(38 + 35 * len(bang) + 3, 720))
+                    st.caption(f"Xếp theo {'tổng các ca' if ca_pick == 'Tất cả ca' else ca_pick}. Cột theo ca và "
+                               "Tổng lấy từ sheet Năng suất nhân viên theo ca (Tổng = cộng các ca); ô trống là không "
+                               "làm ca đó. Mục tiêu (≥ 80%) chấm theo %GTC dùng để xếp hạng.")
+                else:
+                    st.dataframe(rank, width="stretch", hide_index=True,
+                                 column_config={
+                                     col_gan: st.column_config.NumberColumn("Đơn gán", format="%,d"),
+                                     col_gtc: st.column_config.NumberColumn("Đơn GTC", format="%,d"),
+                                     "%GTC": st.column_config.ProgressColumn("%GTC", format="%.2f%%",
+                                                                             min_value=0, max_value=100)})
                 bt1, bt2, bt3 = st.columns([1.3, 1, 1], vertical_alignment="bottom")
                 with bt1:
                     n_pick = st.selectbox("Số nhân viên trong ảnh",
@@ -6592,25 +6655,7 @@ if PAGE == "nang_suat":
                     "Đơn GTC": pd.to_numeric(rank[col_gtc], errors="coerce").fillna(0),
                     "%GTC": rank["%GTC"],
                 }).head(top_n)
-                # Cột theo ca + cột tổng (sheet Năng suất nhân viên theo ca; tổng = cộng các ca)
-                ca_anh = pd.DataFrame()
-                if co_ca and not CA_rng.empty:
-                    _c = CA_rng.assign(MaNV=CA_rng[c_nv_ca].map(staff_id), _ca=CA_rng["Ca"].astype(str).str.strip(),
-                                       _t=pd.to_numeric(CA_rng[c_tong_ca], errors="coerce").fillna(0),
-                                       _g=pd.to_numeric(CA_rng[c_gtc_ca], errors="coerce").fillna(0))
-                    _p = _c.groupby(["MaNV", "_ca"])[["_t", "_g"]].sum()
-                    ca_anh = img_rows[["Hạng", "Nhân viên"]].assign(MaNV=img_rows["Nhân viên"].map(staff_id))
-                    for _ca in ca_list:
-                        _x = _p.xs(_ca, level="_ca") if _ca in _p.index.get_level_values("_ca") else pd.DataFrame(
-                            columns=["_t", "_g"])
-                        ca_anh[f"{_ca}_gan"] = ca_anh["MaNV"].map(_x["_t"])
-                        ca_anh[f"{_ca}_gtc"] = ca_anh["MaNV"].map(_x["_g"])
-                        ca_anh[f"{_ca}_pct"] = ca_anh[f"{_ca}_gtc"] / ca_anh[f"{_ca}_gan"].where(ca_anh[f"{_ca}_gan"] > 0) * 100
-                    _tg = _c.groupby("MaNV")[["_t", "_g"]].sum()
-                    ca_anh["T_gan"] = ca_anh["MaNV"].map(_tg["_t"]).fillna(0)
-                    ca_anh["T_gtc"] = ca_anh["MaNV"].map(_tg["_g"]).fillna(0)
-                    ca_anh["T_pct"] = (ca_anh["T_gtc"] / ca_anh["T_gan"].where(ca_anh["T_gan"] > 0) * 100).fillna(0)
-                    ca_anh["Nhân viên"] = ca_anh["Nhân viên"].map(staff_label)
+                ca_anh = ca_full.head(top_n) if not ca_full.empty else pd.DataFrame()
 
                 def png() -> bytes:
                     """Vẽ ảnh bảng xếp hạng — chỉ chạy khi cần (bấm tải, xem trước hoặc gửi), không vẽ mỗi lần mở tab."""
