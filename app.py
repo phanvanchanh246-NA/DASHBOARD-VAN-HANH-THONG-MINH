@@ -6516,17 +6516,11 @@ if PAGE == "nang_suat":
                 _nghi = rank[nv_col_gtc].map(staff_id).isin(nghi_viec(b_ns))
                 inactive_note(list(rank.loc[_nghi, nv_col_gtc].map(staff_label)))
                 rank = rank[~_nghi]
-                # Người có quá ít đơn gán dễ đạt %GTC rất cao (49 đơn giao 47 = 95,9%) nên không đưa vào xếp hạng:
-                # cần tối thiểu RANK_MIN_GAN_PCT% số đơn gán của người đứng giữa.
+                # Xếp hạng mọi nhân viên có đơn gán (kể cả người ít đơn). _san (RANK_MIN_GAN_PCT% số đơn gán của người
+                # đứng giữa) chỉ còn dùng cho nhãn Bứt phá: kỳ trước phải đủ chừng đó đơn mới so sánh.
                 _gan = pd.to_numeric(rank[col_gan], errors="coerce").fillna(0)
                 _san = float(_gan[_gan > 0].median()) * RANK_MIN_GAN_PCT / 100 if (_gan > 0).any() else 0.0
-                _it = _gan < _san
-                if _it.any():
-                    with st.expander(f"Không xếp hạng {int(_it.sum())} nhân viên có dưới {fmt_int(_san)} đơn gán "
-                                     f"({RANK_MIN_GAN_PCT}% số đơn gán của người đứng giữa)"):
-                        st.markdown("\n".join(f"- {esc(staff_label(n))}: {fmt_int(g)} đơn gán"
-                                              for n, g in zip(rank.loc[_it, nv_col_gtc], _gan[_it])))
-                rank = rank[~_it]
+                rank = rank[_gan > 0]
                 rank["%GTC"] = np.where(rank[col_gan] > 0, rank[col_gtc] / rank[col_gan] * 100, 0.0)
                 rank = rank.sort_values("%GTC", ascending=False).reset_index(drop=True)
                 medals = ["🥇", "🥈", "🥉"]
@@ -6534,7 +6528,7 @@ if PAGE == "nang_suat":
                                         for i in range(len(rank))])
                 rank["Xếp loại"] = [xep_loai(v)[0] for v in rank["%GTC"]]
                 # ⬆ Bứt phá: BUT_PHA_TOP người tăng %GTC nhiều nhất so với kỳ liền trước cùng số ngày (cùng ca đang lọc).
-                # Kỳ trước cũng phải đủ số đơn gán tối thiểu như trên, để không so với một nền quá nhỏ.
+                # Cả kỳ này và kỳ trước phải đủ _san đơn gán, để không so trên một nền quá nhỏ.
                 _n_ngay = (pd.Timestamp(b_ns) - pd.Timestamp(a_ns)).days + 1
                 _pb = pd.Timestamp(a_ns) - pd.Timedelta(days=1)
                 _pa = _pb - pd.Timedelta(days=_n_ngay - 1)
@@ -6553,6 +6547,7 @@ if PAGE == "nang_suat":
                     _tr = _tr[_tr[col_gan] >= max(_san, 1)]
                     _pct_tr = rank[nv_col_gtc].map(staff_id).map(_tr[col_gtc] / _tr[col_gan] * 100)
                     _tang = (rank["%GTC"] - _pct_tr).where(lambda x: x > 0)
+                    _tang = _tang.where(pd.to_numeric(rank[col_gan], errors="coerce").fillna(0) >= _san)  # kỳ này cũng đủ đơn
                     _top = _tang.nlargest(BUT_PHA_TOP).index
                     rank.loc[_top, "but_pha"] = _tang[_top]
                 # Cột theo ca + cột tổng (sheet Năng suất nhân viên theo ca; tổng = cộng các ca), cho mọi người
