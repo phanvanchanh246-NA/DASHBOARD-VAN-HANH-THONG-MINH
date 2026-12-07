@@ -3600,7 +3600,7 @@ def cung_ky(a, b) -> tuple[pd.Timestamp, pd.Timestamp]:
 
 
 def luong_tab(LN: pd.DataFrame, a, b, all_bc: bool, LN_ck: pd.DataFrame | None = None,
-              mot_nv: bool = False) -> None:
+              mot_nv: bool = False, LN_bc: pd.DataFrame | None = None, nv_chon: str | None = None) -> None:
     """Tab Lương: số liệu từ sheet Lương (mỗi dòng là lương 1 nhân viên trong 1 ngày).
     `LN_ck`: số liệu CÙNG KỲ tháng trước (cùng bộ lọc) để ghi tăng / giảm ở các ô và bảng nhân viên.
     `mot_nv`: đang lọc một nhân viên -> ô "Số nhân viên" đổi thành "Số ngày công"."""
@@ -3646,6 +3646,10 @@ def luong_tab(LN: pd.DataFrame, a, b, all_bc: bool, LN_ck: pd.DataFrame | None =
                 float(ck["_lay"].sum()) if co_ck else 0.0),
         "ngay": (ngay_cong, ngay_ck),
     }
+    # Đơn giá TB / đơn = tổng lương ÷ (đơn giao + đơn lấy tính lương): mỗi đơn làm được bao nhiêu tiền lương
+    _sl = gia_tri["gtc"][0] + gia_tri["ltc"][0]
+    _sl_ck = gia_tri["gtc"][1] + gia_tri["ltc"][1]
+    gia_tri["dg"] = (tong / _sl if _sl else 0.0, tong_ck / _sl_ck if _sl_ck else 0.0)
 
     ky_ck = f"{pa:%d/%m}–{pb:%d/%m}"
 
@@ -3663,7 +3667,7 @@ def luong_tab(LN: pd.DataFrame, a, b, all_bc: bool, LN_ck: pd.DataFrame | None =
             if mot_nv else
             ("Số nhân viên (người)", "nv", fmt_int(d['MaNV'].nunique()), f"{fmt_int(ngay_cong)} ngày công",
              spark_by_day(theo_ngay["nv"]), "người"))
-    cot = st.columns(5)
+    cot = st.columns(6)
     for col, (t, k, v, them, sp, u) in zip(cot, (
             ("Tổng lương (VNĐ)", "tong", fmt_money(tong), f"{d['Ngày'].nunique()} ngày có dữ liệu",
              spark_by_day(theo_ngay["t"]), "đ"),
@@ -3673,7 +3677,10 @@ def luong_tab(LN: pd.DataFrame, a, b, all_bc: bool, LN_ck: pd.DataFrame | None =
             ("Đơn GTC tính lương (đơn)", "gtc", fmt_int(d['_giao'].sum()), "",
              spark_by_day(theo_ngay["g"]), "đơn"),
             ("Đơn LTC tính lương (đơn)", "ltc", fmt_int(d['_lay'].sum()), "",
-             spark_by_day(theo_ngay["l"]), "đơn"))):
+             spark_by_day(theo_ngay["l"]), "đơn"),
+            ("Đơn giá TB / đơn (VNĐ)", "dg", fmt_money(gia_tri["dg"][0]), "",
+             spark_by_day(theo_ngay["t"] / (theo_ngay["g"] + theo_ngay["l"]).where((theo_ngay["g"] + theo_ngay["l"]) > 0)),
+             "đ"))):
         delta, sub = so_sanh(k, them)
         with col:
             st.markdown(metric_card(t, v, delta, u, True, delta is not None, sub=sub,
@@ -3689,21 +3696,7 @@ def luong_tab(LN: pd.DataFrame, a, b, all_bc: bool, LN_ck: pd.DataFrame | None =
                                                     Gán=("_n", "sum")))
     by_day = g_day
     if all_bc:
-        # Biểu đồ theo ngày rộng hết khung; tổng lương theo bưu cục nằm NGAY BÊN DƯỚI.
         ve_luong_don(by_day)
-        g_bc = d.groupby("Bưu Cục", as_index=False)["_tong"].sum().sort_values("_tong")
-        fig_bc = px.bar(g_bc, x="_tong", y="Bưu Cục", orientation="h", title="Tổng lương theo bưu cục")
-        fig_bc.update_traces(marker_color=SUCCESS, text=[money_label(v) for v in g_bc["_tong"]],
-                             textposition="outside", cliponaxis=False,
-                             hovertemplate="%{y}<br>%{x:,.0f} đ<extra></extra>")
-        x_max = float(g_bc["_tong"].max() or 0) or 1.0
-        tv = list(np.linspace(0, x_max * 1.15, 5))
-        fig_bc.update_xaxes(title_text="Tổng lương", range=[0, x_max * 1.15], tickvals=tv,
-                            ticktext=[money_label(v) for v in tv])
-        fig_bc.update_yaxes(title_text="")
-        fig_bc.update_layout(height=max(260, 70 * len(g_bc) + 150), showlegend=False,
-                             margin=dict(t=80, b=60, r=80), bargap=0.4)
-        plot_chart(fig_bc, ky=fmt_ky(a, b), width="stretch")
     else:
         # Chọn một bưu cục: biểu đồ theo ngày rộng hết khung, tổng lương từng nhân viên nằm NGAY BÊN DƯỚI
         # (cùng bố cục với khi xem tất cả bưu cục).
@@ -3721,6 +3714,8 @@ def luong_tab(LN: pd.DataFrame, a, b, all_bc: bool, LN_ck: pd.DataFrame | None =
                             ticktext=[money_label(v) for v in tv])
         fig_nv.update_yaxes(automargin=True, tickfont=dict(size=13))
         plot_chart(fig_nv, ky=fmt_ky(a, b), width="stretch")
+    # Tương quan năng suất – lương và đơn giá TB / đơn từng nhân viên (chuyển từ tab Sản lượng · Năng suất · Lương)
+    luong_nhan_vien(LN, LN_bc if LN_bc is not None else LN, a, b, nv_chon)
 
 
 # ── Tương quan sản lượng · năng suất · lương ───────────────────────────
@@ -3755,43 +3750,14 @@ def _chi_so(g: pd.DataFrame) -> pd.Series:
         "Tổng lương": luong, "Lương/ngày": luong / nc if nc else np.nan, "Đơn giá/đơn": luong / sl if sl else np.nan})
 
 
-def tuong_quan_tab(LN: pd.DataFrame, LN_ck: pd.DataFrame, LN_bc: pd.DataFrame, a, b,
-                   all_bc: bool, nv_chon: str | None) -> None:
-    """Tab Sản lượng · Năng suất · Lương: thấy được lương đi theo sản lượng / năng suất ra sao, đơn giá trung bình
-    một đơn của từng bưu cục, từng nhân viên.
-    LN: số liệu đang lọc (bưu cục + nhân viên); LN_ck: cùng kỳ tháng trước; LN_bc: cả bưu cục (không lọc nhân viên)
-    để đặt nhân viên đang chọn cạnh đồng nghiệp."""
-    d, ck, dbc = luong_so_lieu(LN), luong_so_lieu(LN_ck), luong_so_lieu(LN_bc)
+def luong_nhan_vien(LN: pd.DataFrame, LN_bc: pd.DataFrame, a, b, nv_chon: str | None) -> None:
+    """Tab Lương, phần từng nhân viên: tương quan năng suất – lương và đơn giá trung bình một đơn.
+    LN: số liệu đang lọc (bưu cục + nhân viên); LN_bc: cả bưu cục (không lọc nhân viên) để đặt nhân viên đang chọn
+    cạnh đồng nghiệp."""
+    d, dbc = luong_so_lieu(LN), luong_so_lieu(LN_bc)
     ky = fmt_ky(a, b)
     if d.empty or d["SL"].sum() == 0:
-        note("Chưa có số liệu lương trong khoảng ngày đã chọn (sheet Lương).")
         return
-    pa, pb = cung_ky(a, b)
-    ky_ck = f"{pa:%d/%m}–{pb:%d/%m}"
-    tq, tq_ck = _chi_so(d), (_chi_so(ck) if not ck.empty and ck["SL"].sum() > 0 else None)
-
-    # ── 1. Tổng quan ─────────────────────────────────────────────────────
-    section(f"Sản lượng · năng suất · lương · {ky}" + (f" · {nv_chon}" if nv_chon else ""))
-    theo_ngay = d.groupby("Ngày").apply(_chi_so, include_groups=False)
-    o = [("Sản lượng tính lương (đơn)", "Sản lượng", fmt_int, "đơn", f"GTC {fmt_int(tq['GTC'])} · LTC {fmt_int(tq['LTC'])}"),
-         ("Năng suất (đơn / ngày công)", "Năng suất", lambda v: f"{v:,.1f}".replace(",", "#").replace(".", ",").replace("#", "."),
-          "đơn", f"{fmt_int(tq['Ngày công'])} ngày công"),
-         ("%GTC (GTC ÷ đơn gán)", "%GTC", lambda v: f"{v:.2f}%", "%", ""),
-         ("Lương TB / ngày công", "Lương/ngày", fmt_money, "đ", ""),
-         ("Đơn giá TB / đơn", "Đơn giá/đơn", lambda v: fmt_money(v), "đ", "tổng lương ÷ sản lượng")]
-    for col, (ten, k, f, u, them) in zip(st.columns(5), o):
-        v = tq[k]
-        truoc = tq_ck[k] if tq_ck is not None else np.nan
-        co = pd.notna(v) and pd.notna(truoc) and truoc
-        sub = (f"({(v - truoc) / truoc * 100:+.1f}%) so với cùng kỳ {ky_ck}" if co
-               else f"chưa có số cùng kỳ {ky_ck}")
-        with col:
-            st.markdown(metric_card(ten, f(v) if pd.notna(v) else NO_DATA, (v - truoc) if co else None, u, True,
-                                    bool(co), sub=sub, ky=ky, accent=k == "Đơn giá/đơn",
-                                    spark=spark_by_day(theo_ngay[k])), unsafe_allow_html=True)
-    st.caption("Sản lượng tính lương = đơn giao + đơn lấy tính lương (sheet Lương). Năng suất = sản lượng ÷ ngày công. "
-               "Đơn giá TB / đơn = tổng lương ÷ sản lượng: mỗi đơn làm được bao nhiêu tiền lương.")
-
     # ── Tương quan năng suất – lương từng nhân viên ─────────────────────
     nen = dbc if nv_chon and not dbc.empty else d
     nv = nen.groupby("MaNV").apply(_chi_so, include_groups=False).reset_index()
@@ -3879,39 +3845,6 @@ def tuong_quan_tab(LN: pd.DataFrame, LN_ck: pd.DataFrame, LN_bc: pd.DataFrame, a
         fig.update_layout(height=max(320, 26 * len(g) + 120), showlegend=False, margin=dict(l=10, r=40, t=70, b=50),
                           title="Đơn giá TB / đơn (vạch đen: trung bình bưu cục) · nhãn: đơn giá · sản lượng")
         plot_chart(fig, ky=ky, width="stretch")
-
-    # ── 5. Diễn biến theo ngày ───────────────────────────────────────────
-    t = theo_ngay.reset_index()
-    if len(t) >= 2:
-        section(f"Diễn biến theo ngày: năng suất, đơn giá, sản lượng · {ky}")
-        fig = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[0.3, 0.3, 0.4], vertical_spacing=0.06)
-        fig.add_trace(go.Scatter(x=t["Ngày"], y=t["Năng suất"], name="Năng suất (đơn/ngày công)",
-                                 mode="lines+markers+text", line=dict(color=PRIMARY, width=3),
-                                 text=[f"{v:.0f}" for v in t["Năng suất"]], textposition="top center",
-                                 textfont=dict(color=PRIMARY, **LABEL_FONT), cliponaxis=False,
-                                 hovertemplate="%{x|%d/%m}<br>Năng suất %{y:.1f} đơn/ngày<extra></extra>"), row=1, col=1)
-        fig.add_trace(go.Scatter(x=t["Ngày"], y=t["Đơn giá/đơn"], name="Đơn giá TB/đơn (đ)",
-                                 mode="lines+markers+text", line=dict(color=ACCENT, width=3),
-                                 text=[f"{v:,.0f}".replace(",", ".") for v in t["Đơn giá/đơn"]], textposition="top center",
-                                 textfont=dict(color=ACCENT, **LABEL_FONT), cliponaxis=False,
-                                 hovertemplate="%{x|%d/%m}<br>Đơn giá %{y:,.0f} đ/đơn<extra></extra>"), row=2, col=1)
-        for ten_c, cot_c, mau_c in (("Đơn GTC", "GTC", PRIMARY), ("Đơn LTC", "LTC", COL_LTC)):
-            fig.add_trace(go.Bar(x=t["Ngày"], y=t[cot_c], name=ten_c, marker_color=mau_c,
-                                 text=[fmt_int(v) for v in t[cot_c]], textposition="outside", cliponaxis=False,
-                                 textangle=-90 if len(t) > 10 else 0, textfont=dict(color=MUTED, **LABEL_FONT),
-                                 hovertemplate="%{x|%d/%m}<br>" + ten_c + " %{y:,.0f}<extra></extra>"), row=3, col=1)
-        for row, k in ((1, "Năng suất"), (2, "Đơn giá/đơn")):
-            rr = zoom_range(t[k], False)
-            if rr:
-                fig.update_yaxes(range=rr, row=row, col=1)
-        fig.update_yaxes(title_text="Đơn/ngày", row=1, col=1)
-        fig.update_yaxes(title_text="đ/đơn", row=2, col=1)
-        fig.update_yaxes(title_text="Số đơn", row=3, col=1,
-                         range=[0, float(max(t["GTC"].max(), t["LTC"].max())) * 1.35 or 1])
-        fig.update_layout(height=640, barmode="group", bargap=0.2, legend=dict(orientation="h", y=-0.14),
-                          margin=dict(l=70, b=110),
-                          title="Năng suất · đơn giá TB/đơn · sản lượng tính lương theo ngày")
-        plot_chart(fig, width="stretch")
 
     if len(nv) and nv_chon:
         st.caption(f"Biểu đồ tương quan và đơn giá hiện cả bưu cục để so {nv_chon} với đồng nghiệp.")
@@ -6501,26 +6434,22 @@ if PAGE == "nang_suat":
                 return 0.0
             return float(d[cols].apply(pd.to_numeric, errors="coerce").sum().sum())
 
-        _tabs_ns = ['Sản lượng · Năng suất · Lương', 'Lương', 'Cảnh báo lương thấp',
+        _tabs_ns = ['Lương', 'Cảnh báo lương thấp',
                     'Năng Suất Nhân viên', 'Nhận định AI']
         _sub_tab4 = st.tabs(_tabs_ns, key="tabs_ns", default=goto_tab("nang_suat", _tabs_ns))
         with _sub_tab4[0]:
-            # Tương quan sản lượng – năng suất – lương, đơn giá TB/đơn theo bưu cục và nhân viên (sheet Lương)
+            # cả bưu cục (không lọc nhân viên): để biểu đồ tương quan đặt nhân viên đang chọn cạnh đồng nghiệp
             _ln_bc = DF_LUONG_NGAY if bc_ns == "Tất cả" else DF_LUONG_NGAY[
                 DF_LUONG_NGAY["Bưu Cục"].map(norm) == norm(bc_ns)] if not DF_LUONG_NGAY.empty else DF_LUONG_NGAY
-            tuong_quan_tab(cut(filter_staff(DF_LUONG_NGAY, nv_col_ln), a_ns, b_ns),
-                           cut(filter_staff(DF_LUONG_NGAY, nv_col_ln), *cung_ky(a_ns, b_ns)),
-                           cut(_ln_bc, a_ns, b_ns), a_ns, b_ns, bc_ns == "Tất cả",
-                           nv_ns if nv_ns != "Tất cả" else None)
-        with _sub_tab4[1]:
             luong_tab(cut(filter_staff(DF_LUONG_NGAY, nv_col_ln), a_ns, b_ns), a_ns, b_ns,
                       bc_ns == "Tất cả", cut(filter_staff(DF_LUONG_NGAY, nv_col_ln), *cung_ky(a_ns, b_ns)),
-                      mot_nv=nv_ns != "Tất cả")
+                      mot_nv=nv_ns != "Tất cả", LN_bc=cut(_ln_bc, a_ns, b_ns),
+                      nv_chon=nv_ns if nv_ns != "Tất cả" else None)
 
-        with _sub_tab4[2]:
+        with _sub_tab4[1]:
             luong_low_warning(cut(filter_staff(DF_LUONG_NGAY, nv_col_ln), a_ns, b_ns), a_ns, b_ns)
 
-        with _sub_tab4[3]:
+        with _sub_tab4[2]:
             # ── GTC theo ca (sheet Năng suất nhân viên theo ca) và bộ lọc ca cho phần xếp hạng ──
             CA_DF = safe_load("ns_ca")
             c_nv_ca = pick_col(CA_DF, [["nhan vien"]])
@@ -6694,7 +6623,7 @@ if PAGE == "nang_suat":
             elif ca_pick != "Tất cả ca":
                 note(f"Không có số liệu {ca_pick} trong khoảng ngày đã chọn để xếp hạng.")
 
-        with _sub_tab4[4]:
+        with _sub_tab4[3]:
             ai_advisor(
                 "ns", "Năng suất & Lương",
                 f"""Bưu cục: {bc_ns}. Nhân viên: {nv_ns}.
