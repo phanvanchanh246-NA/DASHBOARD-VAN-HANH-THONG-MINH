@@ -405,6 +405,8 @@ SHEET_LINKS: dict[str, str] = {
     # Năng suất & Lương
     "ns_luong": "https://docs.google.com/spreadsheets/d/1OemA7cIZM-5AAvsnQuQphNArKw43de27W75Z-Ri6BcQ/edit?gid=2000227799",
     "ns_gtc": "https://docs.google.com/spreadsheets/d/1OemA7cIZM-5AAvsnQuQphNArKw43de27W75Z-Ri6BcQ/edit?gid=1695228663",
+    # Năng suất nhân viên theo ca: Bưu cục | Nhân viên | Ca (CA1/CA2) | Ngày | Tổng đơn | Tổng đơn GTC | % GTC | LT | Chuyến đi
+    "ns_ca": "https://docs.google.com/spreadsheets/d/1lJt4ZXVjIPoUYZF73nsPmVfziJSBXBISUWU1ldSxWH4/edit?gid=1428607068",
     # Lương theo ngày từng nhân viên: Nhân viên | Bưu cục | Thâm niên | Thời gian | Số đơn gán Giao/Lấy |
     # Đơn giao/lấy tính lương | Số ngày đi làm | Lương HH/ ngày | Tổng lương | Lương đảm bảo
     "luong": "https://docs.google.com/spreadsheets/d/1OemA7cIZM-5AAvsnQuQphNArKw43de27W75Z-Ri6BcQ/edit?gid=1747603664",
@@ -3820,7 +3822,7 @@ def format_rank_notice(text: str) -> str:
 # ── Cảnh báo nhân sự ────────────────────────────────────────────────────
 HR_DEFAULTS = {"low": 70.0, "streak": 3, "drop": 10.0, "absent": 3, "ratio": 50}
 HR_QUIT_DAYS = 7     # không phát sinh đơn từ 7 ngày trở lên: coi như đã nghỉ việc, không hiển thị
-# Thi đua và Xếp hạng & gửi thông báo: không có đơn gán QUÁ 5 ngày (tính tới ngày cuối của kỳ đang xem,
+# Thi đua và Năng Suất Nhân viên (xếp hạng & gửi thông báo): không có đơn gán QUÁ 5 ngày (tính tới ngày cuối của kỳ đang xem,
 # theo sheet năng suất) thì coi như nghỉ việc / không làm, tự loại khỏi bảng xếp hạng.
 RANK_INACTIVE_DAYS = 5
 # Xếp hạng %GTC: chỉ xếp người có số đơn gán từ 50% số đơn gán của người đứng giữa (trung vị) trở lên.
@@ -4889,7 +4891,7 @@ SHEET_LABELS = {
     "opr_tts": "OPR TikTok",
     "kpi": "KPI", "kpi_cty": "KPI công ty", "doanh_thu": "Doanh thu", "kh_moi": "Khách hàng mới",
     "pheu_kh": "Phễu khách hàng", "ns_luong": "Lương nhân viên", "ns_gtc": "Năng suất GTC",
-    "luong": "Lương theo ngày", "truy_thu": "Truy thu",
+    "luong": "Lương theo ngày", "truy_thu": "Truy thu", "ns_ca": "Năng suất nhân viên theo ca",
 }
 
 
@@ -6151,6 +6153,56 @@ if PAGE == "canh_bao_ns":
 # ═══════════════════════════════════════════════════════════════════════
 # TAB 4 — NĂNG SUẤT VÀ LƯƠNG
 # ═══════════════════════════════════════════════════════════════════════
+def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca_pick: str) -> None:
+    """GTC theo ca (sheet Năng suất nhân viên theo ca): ô %GTC từng ca và cả hai ca, biểu đồ %GTC từng nhân viên
+    theo ca (mỗi người một cột mỗi ca). %GTC = tổng GTC ÷ tổng đơn, không lấy trung bình các ngày."""
+    d = d.assign(_ca=d["Ca"].astype(str).str.strip(),
+                 _t=pd.to_numeric(d[c_tong], errors="coerce").fillna(0),
+                 _g=pd.to_numeric(d[c_gtc], errors="coerce").fillna(0))
+    d = d[d["_t"] > 0]
+    if d.empty:
+        return
+    section(f"GTC theo ca · {ky}")
+    ca_ds = sorted(d["_ca"].unique())
+    mau_ca = {c: [CAT[0], CAT[3], CAT[5]][i % 3] for i, c in enumerate(ca_ds)}
+    o = [(f"%GTC {c}", d[d["_ca"] == c]) for c in ca_ds] + [("%GTC cả ngày (các ca)", d)]
+    for col, (ten, x) in zip(st.columns(len(o)), o):
+        t, g = float(x["_t"].sum()), float(x["_g"].sum())
+        with col:
+            st.markdown(metric_card(ten, f"{g / t * 100:,.2f}%" if t else NO_DATA, None,
+                                    sub=f"{fmt_int(g)} GTC / {fmt_int(t)} đơn · {x[c_nv].map(staff_id).nunique()} NV",
+                                    ky=ky, accent=ten.startswith("%GTC cả")), unsafe_allow_html=True)
+    nv = (d.assign(MaNV=d[c_nv].map(staff_id))
+          .groupby(["MaNV", "_ca"]).agg(t=("_t", "sum"), g=("_g", "sum")).reset_index())
+    nv["r"] = nv["g"] / nv["t"] * 100
+    ten = d.assign(MaNV=d[c_nv].map(staff_id)).groupby("MaNV")[c_nv].last().map(staff_label)
+    # sắp theo %GTC của ca đang lọc (cả ngày nếu Tất cả ca), thấp nhất ở dưới cùng
+    tong = nv.groupby("MaNV")[["t", "g"]].sum()
+    khoa = (nv[nv["_ca"] == ca_pick].set_index("MaNV")["r"] if ca_pick in ca_ds
+            else tong["g"] / tong["t"] * 100).reindex(tong.index).fillna(-1)
+    thu_tu = khoa.sort_values().index.tolist()
+    fig = go.Figure()
+    for c in ca_ds:
+        x = nv[nv["_ca"] == c].set_index("MaNV").reindex(thu_tu)
+        fig.add_trace(go.Bar(
+            y=[esc(ten.get(m, m)) for m in thu_tu], x=x["r"], orientation="h", name=c, marker_color=mau_ca[c],
+            opacity=1 if ca_pick in ("Tất cả ca", c) else 0.35,
+            text=[f"{v:.1f}%" if pd.notna(v) else "" for v in x["r"]], textposition="outside", cliponaxis=False,
+            textfont=dict(size=10),
+            customdata=np.stack([x["g"].fillna(0), x["t"].fillna(0)], axis=-1),
+            hovertemplate="%{y}<br>" + c + " %{x:.2f}% · %{customdata[0]:,.0f}/%{customdata[1]:,.0f} đơn<extra></extra>"))
+    fig.add_vline(x=80, line_color=KPI_LINE["color"], line_dash="dash")
+    fig.update_layout(barmode="group", height=max(380, 34 * len(thu_tu) + 160), bargap=0.25, bargroupgap=0.05,
+                      title="%GTC từng nhân viên theo ca (vạch: mục tiêu 80%)",
+                      legend=dict(orientation="h", y=-0.06 if len(thu_tu) > 15 else -0.15),
+                      margin=dict(l=10, r=40, t=80, b=60))
+    fig.update_xaxes(range=[0, 112], ticksuffix="%")
+    fig.update_yaxes(automargin=True, tickfont=dict(size=11))
+    plot_chart(fig, ky=ky, width="stretch")
+    st.caption("Nguồn: sheet Năng suất nhân viên theo ca (Tổng đơn, Tổng đơn GTC từng ca). Sắp theo %GTC của ca đang "
+               "chọn ở bộ lọc Ca (Tất cả ca: theo cả ngày), thấp nhất ở dưới.")
+
+
 if PAGE == "nang_suat":
     with st.container():
         nv_col_luong = pick_col(DF_LUONG, [["nhan vien"]])
@@ -6276,7 +6328,7 @@ if PAGE == "nang_suat":
             return float(d[cols].apply(pd.to_numeric, errors="coerce").sum().sum())
 
         _tabs_ns = ['Sản lượng · Năng suất · Lương', 'Lương', 'Cảnh báo lương thấp', '%GTC theo kỳ',
-                    'Xếp hạng & gửi thông báo', 'Nhận định AI']
+                    'Năng Suất Nhân viên', 'Nhận định AI']
         _sub_tab4 = st.tabs(_tabs_ns, key="tabs_ns", default=goto_tab("nang_suat", _tabs_ns))
         with _sub_tab4[0]:
             # Tương quan sản lượng – năng suất – lương, đơn giá TB/đơn theo bưu cục và nhân viên (sheet Lương)
@@ -6320,9 +6372,31 @@ if PAGE == "nang_suat":
                 note("Chưa đủ dữ liệu gán và giao để vẽ biểu đồ.")
 
         with _sub_tab4[4]:
-            if col_gan and col_gtc and nv_col_gtc and not G_range.empty:
-                section("Xếp hạng nhân viên theo %GTC")
-                rank = G_range.groupby(nv_col_gtc, as_index=False).agg({col_gan: "sum", col_gtc: "sum"})
+            # ── GTC theo ca (sheet Năng suất nhân viên theo ca) và bộ lọc ca cho phần xếp hạng ──
+            CA_DF = safe_load("ns_ca")
+            c_nv_ca = pick_col(CA_DF, [["nhan vien"]])
+            c_tong_ca = pick_col(CA_DF, [["tong don"]], exclude=["gtc"])
+            c_gtc_ca = pick_col(CA_DF, [["tong don gtc"], ["gtc"]], exclude=["%"])
+            co_ca = (not CA_DF.empty and "Ca" in CA_DF.columns and bool(c_nv_ca and c_tong_ca and c_gtc_ca))
+            ca_list = (sorted(CA_DF["Ca"].dropna().astype(str).str.strip().unique()) if co_ca else [])
+            ca_pick = st.radio("Ca", ["Tất cả ca"] + ca_list, horizontal=True, key="rank_ca",
+                               help="Tất cả ca: số liệu cả ngày (sheet Năng suất nhân viên). CA1 / CA2: sheet "
+                                    "Năng suất nhân viên theo ca.") if co_ca else "Tất cả ca"
+            CA_rng = cut(filter_staff(CA_DF, c_nv_ca), a_ns, b_ns) if co_ca else pd.DataFrame()
+            if co_ca and not CA_rng.empty:
+                gtc_theo_ca(CA_rng, c_nv_ca, c_tong_ca, c_gtc_ca, fmt_ky(a_ns, b_ns), ca_pick)
+            elif co_ca:
+                note("Sheet Năng suất nhân viên theo ca chưa có số liệu trong khoảng ngày đã chọn.")
+            # Bảng xếp hạng: Tất cả ca dùng sheet Năng suất nhân viên như trước; chọn một ca thì dùng sheet theo ca
+            if ca_pick != "Tất cả ca" and not CA_rng.empty:
+                G_rank = CA_rng[CA_rng["Ca"].astype(str).str.strip() == ca_pick].rename(
+                    columns={c_nv_ca: nv_col_gtc, c_tong_ca: col_gan, c_gtc_ca: col_gtc})
+            else:
+                G_rank = G_range
+            ca_txt = "" if ca_pick == "Tất cả ca" else f" · {ca_pick}"
+            if col_gan and col_gtc and nv_col_gtc and not G_rank.empty:
+                section(f"Xếp hạng nhân viên theo %GTC{ca_txt}")
+                rank = G_rank.groupby(nv_col_gtc, as_index=False).agg({col_gan: "sum", col_gtc: "sum"})
                 _nghi = rank[nv_col_gtc].map(staff_id).isin(nghi_viec(b_ns))
                 inactive_note(list(rank.loc[_nghi, nv_col_gtc].map(staff_label)))
                 rank = rank[~_nghi]
@@ -6364,13 +6438,13 @@ if PAGE == "nang_suat":
                 def png() -> bytes:
                     """Vẽ ảnh bảng xếp hạng — chỉ chạy khi cần (bấm tải, xem trước hoặc gửi), không vẽ mỗi lần mở tab."""
                     return render_rank_image(
-                        img_rows, "BẢNG XẾP HẠNG NHÂN VIÊN THEO %GTC",
-                        f"{a_ns:%d/%m/%Y} – {b_ns:%d/%m/%Y}  ·  Bưu cục: {bc_ns}",
+                        img_rows, "BẢNG XẾP HẠNG NHÂN VIÊN THEO %GTC" + ca_txt.replace(" · ", " · ").upper(),
+                        f"{a_ns:%d/%m/%Y} – {b_ns:%d/%m/%Y}  ·  Bưu cục: {bc_ns}" + ca_txt,
                         f"Mục tiêu: %GTC ≥ 80%  ·  {len(img_rows)}/{len(rank)} nhân viên  ·  "
                         f"Dữ liệu đến {REF_DATE:%d/%m/%Y}")
                 with bt2:
                     st.download_button("TẢI ẢNH BẢNG XẾP HẠNG", png,
-                                       f"xep_hang_gtc_{b_ns:%Y%m%d}.png", "image/png",
+                                       f"xep_hang_gtc{ca_txt.replace(' · ', '_').lower()}_{b_ns:%Y%m%d}.png", "image/png",
                                        key="dl_rank_img", width="stretch", on_click="ignore")
                 with bt3:
                     dang_xem = st.session_state.get("show_rank_preview", False)
@@ -6386,7 +6460,7 @@ if PAGE == "nang_suat":
                 st.markdown("**Thông báo xếp hạng gửi nhân viên (Telegram / GTalk)**")
                 st.session_state.setdefault("rank_msg", "")
                 ky_txt = f"{a_ns:%d/%m/%Y} – {b_ns:%d/%m/%Y}"
-                ctx_sig = f"{ky_txt}|{bc_ns}|{nv_ns}|{len(rank)}"
+                ctx_sig = f"{ky_txt}|{bc_ns}|{nv_ns}|{ca_pick}|{len(rank)}"
                 n_dat_rank = int((rank["%GTC"] >= 80).sum())
 
                 tn1, tn2 = st.columns([1.3, 2], vertical_alignment="bottom")
@@ -6402,7 +6476,8 @@ if PAGE == "nang_suat":
                     with st.spinner("AI đang soạn thông báo..."):
                         tg_mo_ta, tg_tiep = describe_period(a_ns, b_ns)
                         ok_ai, ai_text = ask_ai_checked(rank_notice_prompt(
-                            tone, tg_mo_ta, tg_tiep, "toàn bộ các bưu cục" if bc_ns == "Tất cả" else f"bưu cục {bc_ns}",
+                            tone, tg_mo_ta, tg_tiep, ("toàn bộ các bưu cục" if bc_ns == "Tất cả" else f"bưu cục {bc_ns}")
+                            + ("" if ca_pick == "Tất cả ca" else f", riêng {ca_pick}"),
                             top_txt, len(rank), n_dat_rank), quick=True)
                     if ok_ai:
                         st.session_state["rank_msg"] = format_rank_notice(clean_tele_text(ai_text))
@@ -6411,7 +6486,9 @@ if PAGE == "nang_suat":
                         st.error(ai_text)
 
                 notice_send_panel("rank", ctx_sig, "AI VIẾT THÔNG BÁO XẾP HẠNG", bc_ns, png,
-                                  f"xep_hang_gtc_{b_ns:%Y%m%d}.png")
+                                  f"xep_hang_gtc{ca_txt.replace(' · ', '_').lower()}_{b_ns:%Y%m%d}.png")
+            elif ca_pick != "Tất cả ca":
+                note(f"Không có số liệu {ca_pick} trong khoảng ngày đã chọn để xếp hạng.")
 
         with _sub_tab4[5]:
             ai_advisor(
