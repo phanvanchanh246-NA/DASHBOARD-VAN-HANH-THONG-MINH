@@ -4952,6 +4952,7 @@ DEFAULT_N1 = clamp(YESTERDAY_VN)
 # Mặc định 7 ngày gần nhất theo giờ Việt Nam: từ N-7 đến N-1.
 # Kẹp lại trong khoảng ngày thực có trong dữ liệu để st.date_input không báo lỗi.
 QUICK_OPTIONS = ["Ngày", "Tuần", "Tháng"]   # bộ lọc "Chọn nhanh" của tab Vận hành, Kinh doanh
+QUICK_NS = ["Kỳ lương", "Ngày", "Tuần", "Tháng"]   # Chọn nhanh của trang Năng suất & Lương (mặc định kỳ lương như cũ)
 DEFAULT_7D_END = clamp(YESTERDAY_VN)
 DEFAULT_7D_START = clamp(YESTERDAY_VN - timedelta(days=6))
 if DEFAULT_7D_START > DEFAULT_7D_END:
@@ -6338,15 +6339,28 @@ if PAGE == "nang_suat":
         nv_col_gtc = pick_col(DF_NSGTC, [["nhan vien"]])
         nv_col_ln = pick_col(DF_LUONG_NGAY, [["nhan vien"]])
 
-        n1, n2, n3 = st.columns([1.1, 1.3, 1.3])
+        n1, n2, n_q, n3 = st.columns([0.9, 1.1, 1.9, 1.2])
         with n1:
             bc_ns = st.selectbox("Bưu cục", ALL_BC, key="bc_ns")
+        with n_q:
+            if st.session_state.get("quick_ns") not in QUICK_NS:
+                st.session_state.pop("quick_ns", None)
+            quick_ns = st.radio("Chọn nhanh", QUICK_NS, horizontal=True, key="quick_ns",
+                                help="Kỳ lương: 01–15 hoặc 16–cuối tháng. Ngày: ngày có số liệu mới nhất. Tuần / "
+                                     "Tháng: từ đầu tuần / đầu tháng tới ngày có số liệu mới nhất. Vẫn tự sửa ngày "
+                                     "được ở ô Khoảng ngày.")
 
         # Chọn khoảng ngày TRƯỚC (ô vẫn nằm ở cột thứ 3) để danh sách nhân viên chỉ gồm người có số liệu
         # trong khoảng đó — không hiện người đã nghỉ / chưa vào làm / không có đơn trong kỳ đang xem.
         with n3:
             ns_pa, ns_pb, _, _, _, _ = pay_period(REF_DATE)
-            a_ns, b_ns = date_range_picker("Khoảng ngày (theo kỳ lương)", ns_pa, ns_pb, "date_ns")
+            if quick_ns == "Ngày":
+                ns_pa, ns_pb = REF_DATE, REF_DATE
+            elif quick_ns == "Tuần":
+                ns_pa, ns_pb = REF_DATE - timedelta(days=REF_DATE.weekday()), REF_DATE
+            elif quick_ns == "Tháng":
+                ns_pa, ns_pb = REF_DATE.replace(day=1), REF_DATE
+            a_ns, b_ns = synced_range_picker("Khoảng ngày", ns_pa, ns_pb, "date_ns", sync_token=quick_ns)
 
         # Gom danh sách nhân viên từ các sheet, gộp theo mã để không bị trùng dòng.
         c_gan_ds = pick_col(DF_NSGTC, [["san luong gan"], ["gan"]])
