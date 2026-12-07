@@ -6339,7 +6339,7 @@ if PAGE == "nang_suat":
         nv_col_gtc = pick_col(DF_NSGTC, [["nhan vien"]])
         nv_col_ln = pick_col(DF_LUONG_NGAY, [["nhan vien"]])
 
-        n1, n_q, n2, n3 = st.columns([0.9, 1.9, 1.1, 1.2])
+        n1, n2, n_q, n3 = st.columns([0.9, 1.1, 1.9, 1.2])
         with n1:
             bc_ns = st.selectbox("Bưu cục", ALL_BC, key="bc_ns")
         with n_q:
