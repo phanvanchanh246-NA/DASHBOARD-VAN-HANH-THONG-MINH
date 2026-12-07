@@ -1551,6 +1551,7 @@ KPI_DINH_NGHIA = {
     "KPI công ty": "KPI công ty: mốc công ty chấm theo THÁNG từ sheet KPI công ty, so với lũy kế tháng. "
                    "Gồm %GTC Sameday (hàng mới ca 1 + ca 2), %FD (trả hàng), Lost Rate (3 nhóm đơn lỗi), "
                    "số NV thâm niên trên 3 tháng.",
+    "Mục tiêu": "Mục tiêu %GTC của nhân viên: 80% (mốc xếp hạng / thưởng ở tab Năng Suất Nhân viên).",
 }
 _KPI_TEN = ["KPI vận hành"]      # bộ KPI đang vẽ; tab KPI công ty đổi tạm sang "KPI công ty"
 
@@ -6153,7 +6154,47 @@ if PAGE == "canh_bao_ns":
 # ═══════════════════════════════════════════════════════════════════════
 # TAB 4 — NĂNG SUẤT VÀ LƯƠNG
 # ═══════════════════════════════════════════════════════════════════════
-def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca_pick: str) -> None:
+def ca_khung(d: pd.DataFrame, c_tong: str, c_gtc: str, ca: str | None, kieu: str) -> pd.DataFrame:
+    """Khung theo ngày (Ngày | Bưu Cục | Giá Trị | Trọng Số) của sheet theo ca để dùng get_period_data /
+    period_cards. ca=None: tổng các ca. kieu="pct": Giá Trị = %GTC, Trọng Số = tổng đơn (bình quân gia quyền);
+    kieu="gtc": Giá Trị = số đơn GTC (cộng)."""
+    x = d if ca is None else d[d["Ca"].astype(str).str.strip() == ca]
+    x = x.assign(_t=pd.to_numeric(x[c_tong], errors="coerce").fillna(0),
+                 _g=pd.to_numeric(x[c_gtc], errors="coerce").fillna(0))
+    g = x.groupby("Ngày").agg(t=("_t", "sum"), gg=("_g", "sum")).reset_index()
+    g = g[g["t"] > 0]
+    return pd.DataFrame({"Ngày": g["Ngày"], "Bưu Cục": "Tất cả",
+                         "Giá Trị": (g["gg"] / g["t"] * 100) if kieu == "pct" else g["gg"],
+                         "Trọng Số": g["t"] if kieu == "pct" else 1.0})
+
+
+def ca_canh_bao(d_all: pd.DataFrame, c_tong: str, c_gtc: str, ca_ds: list[str], ref) -> str:
+    """Dòng cảnh báo khi %GTC hoặc sản lượng GTC của từng ca GIẢM so với N-1, W-1, M-1 (khung cùng số ngày)."""
+    ten_ky = {"n": ("ngày", "N-1"), "w": ("tuần", "W-1"), "m": ("tháng", "M-1")}
+    dong = []
+    for ca in ca_ds:
+        p_r = get_period_data(ca_khung(d_all, c_tong, c_gtc, ca, "pct"), ref)
+        p_g = get_period_data(ca_khung(d_all, c_tong, c_gtc, ca, "gtc"), ref, "sum")
+        y = []
+        for k, (ky, so) in ten_ky.items():
+            if p_r[f"has_{k}"] and p_r[f"has_{k}1"] and p_r[k] < p_r[k + "1"]:
+                y.append(f"%GTC {ky} {p_r[k]:.2f}% giảm <b>{p_r[k + '1'] - p_r[k]:.2f}</b> điểm so với {so} "
+                         f"({p_r[k + '1']:.2f}%)")
+            if p_g[f"has_{k}"] and p_g[f"has_{k}1"] and p_g[k] < p_g[k + "1"] and p_g[k + "1"]:
+                y.append(f"sản lượng GTC {ky} {fmt_int(p_g[k])} đơn giảm <b>{fmt_int(p_g[k + '1'] - p_g[k])}</b> đơn "
+                         f"({(p_g[k] / p_g[k + '1'] - 1) * 100:+.1f}%) so với {so}")
+        if y:
+            dong.append(f"<b>{esc(ca)}</b>: " + "; ".join(y))
+    if not dong:
+        return ("<div class='ghn-alert ok'><span class='a-tag tag-ok'>ỔN</span>%GTC và sản lượng GTC "
+                + ("các ca" if len(ca_ds) > 1 else esc(ca_ds[0])) + " không giảm so với N-1, W-1, M-1.</div>")
+    return ("<div class='ghn-alert danger'><span class='a-tag tag-danger'>CẢNH BÁO GIẢM</span>"
+            f"Tính đến {pd.Timestamp(ref):%d/%m/%Y}, kỳ trước cùng số ngày:" + "".join(f"<br>• {x}" for x in dong)
+            + "</div>")
+
+
+def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca_pick: str,
+                d_all: pd.DataFrame | None = None, ref=None) -> None:
     """GTC theo ca (sheet Năng suất nhân viên theo ca): ô %GTC từng ca và cả hai ca, biểu đồ sản lượng gán, GTC
     và %GTC từng ngày (theo ca đang chọn, Tất cả ca = tổng). %GTC = tổng GTC ÷ tổng đơn, không lấy trung bình các ngày."""
     d = d.assign(_ca=d["Ca"].astype(str).str.strip(),
@@ -6172,6 +6213,21 @@ def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca
             st.markdown(metric_card(ten, f"{g / t * 100:,.2f}%" if t else NO_DATA, None,
                                     sub=f"{fmt_int(g)} GTC / {fmt_int(t)} đơn · {x[c_nv].map(staff_id).nunique()} NV",
                                     ky=ky, accent=ten.startswith("%GTC cả")), unsafe_allow_html=True)
+    # So sánh N-1 / W-1 / M-1 theo ca đang chọn (Tất cả ca = tổng), và cảnh báo ca nào giảm
+    if d_all is not None and not d_all.empty and ref is not None:
+        ca_so = ca_pick if ca_pick in ca_ds else None
+        ten_so = ca_pick if ca_so else "tổng các ca"
+        st.markdown(f"<div class='card-group'>So với kỳ trước · {esc(ten_so)}</div>", unsafe_allow_html=True)
+        _KPI_TEN[0] = "Mục tiêu"          # mốc 80% là mục tiêu %GTC nhân viên, không phải KPI vận hành
+        try:
+            period_cards(ca_khung(d_all, c_tong, c_gtc, ca_so, "pct"), ref, "%", True, "wavg", f"%GTC {ten_so}",
+                         target=80.0)
+        finally:
+            _KPI_TEN[0] = "KPI vận hành"
+        period_cards(ca_khung(d_all, c_tong, c_gtc, ca_so, "gtc"), ref, "đơn", True, "sum",
+                     f"Sản lượng GTC {ten_so}")
+        st.markdown(ca_canh_bao(d_all, c_tong, c_gtc, [ca_so] if ca_so else ca_ds, ref), unsafe_allow_html=True)
+
     # Sản lượng gán, sản lượng GTC (cột) và %GTC (đường) từng ngày: theo ca đang chọn, Tất cả ca = tổng các ca
     x = d if ca_pick not in ca_ds else d[d["_ca"] == ca_pick]
     ng = x.groupby("Ngày").agg(t=("_t", "sum"), g=("_g", "sum")).reset_index()
@@ -6368,7 +6424,9 @@ if PAGE == "nang_suat":
                                     "Năng suất nhân viên theo ca.") if co_ca else "Tất cả ca"
             CA_rng = cut(filter_staff(CA_DF, c_nv_ca), a_ns, b_ns) if co_ca else pd.DataFrame()
             if co_ca and not CA_rng.empty:
-                gtc_theo_ca(CA_rng, c_nv_ca, c_tong_ca, c_gtc_ca, fmt_ky(a_ns, b_ns), ca_pick)
+                _ca_all = filter_staff(CA_DF, c_nv_ca)
+                gtc_theo_ca(CA_rng, c_nv_ca, c_tong_ca, c_gtc_ca, fmt_ky(a_ns, b_ns), ca_pick, _ca_all,
+                            min(pd.Timestamp(b_ns), CA_rng["Ngày"].max()))
             elif co_ca:
                 note("Sheet Năng suất nhân viên theo ca chưa có số liệu trong khoảng ngày đã chọn.")
             # Bảng xếp hạng: Tất cả ca dùng sheet Năng suất nhân viên như trước; chọn một ca thì dùng sheet theo ca
