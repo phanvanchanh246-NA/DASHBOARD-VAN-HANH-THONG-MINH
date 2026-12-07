@@ -3667,25 +3667,27 @@ def luong_tab(LN: pd.DataFrame, a, b, all_bc: bool, LN_ck: pd.DataFrame | None =
             if mot_nv else
             ("Số nhân viên (người)", "nv", fmt_int(d['MaNV'].nunique()), f"{fmt_int(ngay_cong)} ngày công",
              spark_by_day(theo_ngay["nv"]), "người"))
-    cot = st.columns(6)
-    for col, (t, k, v, them, sp, u) in zip(cot, (
-            ("Tổng lương (VNĐ)", "tong", fmt_money(tong), f"{d['Ngày'].nunique()} ngày có dữ liệu",
-             spark_by_day(theo_ngay["t"]), "đ"),
-            o_nv,
-            ("Lương TB / ngày công (VNĐ)", "tb", fmt_money(tong / ngay_cong if ngay_cong else 0), "",
-             spark_by_day(theo_ngay["t"] / theo_ngay["n"].where(theo_ngay["n"] > 0)), "đ"),
-            ("Đơn GTC tính lương (đơn)", "gtc", fmt_int(d['_giao'].sum()), "",
-             spark_by_day(theo_ngay["g"]), "đơn"),
-            ("Đơn LTC tính lương (đơn)", "ltc", fmt_int(d['_lay'].sum()), "",
-             spark_by_day(theo_ngay["l"]), "đơn"),
-            ("Đơn giá TB / đơn (VNĐ)", "dg", fmt_money(gia_tri["dg"][0]), "",
-             spark_by_day(theo_ngay["t"] / (theo_ngay["g"] + theo_ngay["l"]).where((theo_ngay["g"] + theo_ngay["l"]) > 0)),
-             "đ"))):
-        delta, sub = so_sanh(k, them)
-        with col:
-            st.markdown(metric_card(t, v, delta, u, True, delta is not None, sub=sub,
-                                    accent=t.startswith("Tổng lương"), ky=fmt_ky(a, b), spark=sp),
-                        unsafe_allow_html=True)
+    # 2 hàng x 3 ô: hàng trên là TIỀN (tổng lương, lương TB / ngày công, đơn giá TB / đơn),
+    # hàng dưới là SỐ LƯỢNG (nhân viên hoặc ngày công, đơn GTC, đơn LTC).
+    o_tien = (
+        ("Tổng lương (VNĐ)", "tong", fmt_money(tong), f"{d['Ngày'].nunique()} ngày có dữ liệu",
+         spark_by_day(theo_ngay["t"]), "đ"),
+        ("Lương TB / ngày công (VNĐ)", "tb", fmt_money(tong / ngay_cong if ngay_cong else 0), "",
+         spark_by_day(theo_ngay["t"] / theo_ngay["n"].where(theo_ngay["n"] > 0)), "đ"),
+        ("Đơn giá TB / đơn (VNĐ)", "dg", fmt_money(gia_tri["dg"][0]), "",
+         spark_by_day(theo_ngay["t"] / (theo_ngay["g"] + theo_ngay["l"]).where((theo_ngay["g"] + theo_ngay["l"]) > 0)),
+         "đ"))
+    o_so = (
+        o_nv,
+        ("Đơn GTC tính lương (đơn)", "gtc", fmt_int(d['_giao'].sum()), "", spark_by_day(theo_ngay["g"]), "đơn"),
+        ("Đơn LTC tính lương (đơn)", "ltc", fmt_int(d['_lay'].sum()), "", spark_by_day(theo_ngay["l"]), "đơn"))
+    for hang in (o_tien, o_so):
+        for col, (t, k, v, them, sp, u) in zip(st.columns(3), hang):
+            delta, sub = so_sanh(k, them)
+            with col:
+                st.markdown(metric_card(t, v, delta, u, True, delta is not None, sub=sub,
+                                        accent=t.startswith("Tổng lương"), ky=fmt_ky(a, b), spark=sp),
+                            unsafe_allow_html=True)
 
     # Đơn GTC = "Đơn giao tính lương", Đơn LTC = "Đơn lấy tính lương" của chính sheet Lương
     # (đã đối chiếu: khớp số GTC của sheet Năng suất nhân viên).
