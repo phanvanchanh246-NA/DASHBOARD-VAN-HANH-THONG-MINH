@@ -6501,7 +6501,7 @@ if PAGE == "nang_suat":
                 return 0.0
             return float(d[cols].apply(pd.to_numeric, errors="coerce").sum().sum())
 
-        _tabs_ns = ['Sản lượng · Năng suất · Lương', 'Lương', 'Cảnh báo lương thấp', '%GTC theo kỳ',
+        _tabs_ns = ['Sản lượng · Năng suất · Lương', 'Lương', 'Cảnh báo lương thấp',
                     'Năng Suất Nhân viên', 'Nhận định AI']
         _sub_tab4 = st.tabs(_tabs_ns, key="tabs_ns", default=goto_tab("nang_suat", _tabs_ns))
         with _sub_tab4[0]:
@@ -6521,31 +6521,6 @@ if PAGE == "nang_suat":
             luong_low_warning(cut(filter_staff(DF_LUONG_NGAY, nv_col_ln), a_ns, b_ns), a_ns, b_ns)
 
         with _sub_tab4[3]:
-            section("%GTC theo Ngày, Tuần, Tháng")
-            if col_gan and col_gtc and not G.empty:
-                gm = pd.DataFrame({
-                    "Ngày": G["Ngày"],
-                    "Giá Trị": np.where(G[col_gan] > 0, G[col_gtc] / G[col_gan] * 100, np.nan),
-                    "Trọng Số": G[col_gan],
-                }).dropna(subset=["Ngày"])
-                period_cards(gm, b_ns, "%", True, "wavg", "%GTC")
-            else:
-                gm = pd.DataFrame(columns=["Ngày", "Giá Trị", "Trọng Số"])
-                note("Chưa đọc được cột 'Số đơn gán' hoặc 'Đơn giao tính lương' trong sheet năng suất.")
-
-            section("Biểu đồ sản lượng gán, sản lượng GTC và %GTC")
-            if col_gan and col_gtc and not G_range.empty:
-                g_ns = G_range.groupby("Ngày", as_index=False).agg({col_gan: "sum", col_gtc: "sum"})
-                g_ns["r"] = np.where(g_ns[col_gan] > 0, g_ns[col_gtc] / g_ns[col_gan] * 100, 0.0)
-                fig_ns = two_row_fig(g_ns["Ngày"], [("Sản lượng gán", g_ns[col_gan], COL_VOL),
-                                                    ("Sản lượng GTC", g_ns[col_gtc], PRIMARY)],
-                                     [("% GTC", g_ns["r"], PRIMARY, "circle")], "Sản lượng gán · GTC · tỷ lệ",
-                                     target=80.0, height=500)
-                plot_chart(fig_ns, width="stretch")
-            else:
-                note("Chưa đủ dữ liệu gán và giao để vẽ biểu đồ.")
-
-        with _sub_tab4[4]:
             # ── GTC theo ca (sheet Năng suất nhân viên theo ca) và bộ lọc ca cho phần xếp hạng ──
             CA_DF = safe_load("ns_ca")
             c_nv_ca = pick_col(CA_DF, [["nhan vien"]])
@@ -6719,7 +6694,7 @@ if PAGE == "nang_suat":
             elif ca_pick != "Tất cả ca":
                 note(f"Không có số liệu {ca_pick} trong khoảng ngày đã chọn để xếp hạng.")
 
-        with _sub_tab4[5]:
+        with _sub_tab4[4]:
             ai_advisor(
                 "ns", "Năng suất & Lương",
                 f"""Bưu cục: {bc_ns}. Nhân viên: {nv_ns}.
