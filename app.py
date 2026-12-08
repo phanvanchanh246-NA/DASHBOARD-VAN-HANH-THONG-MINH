@@ -8845,6 +8845,39 @@ def event_page() -> None:
                               range=[0, float(max(np.nanmax(x) for x in dinh)) * 1.25 or 1])
             fig2.update_xaxes(tickformat="%d/%m")
             plot_chart(fig2, width="stretch")
+            # Bưu cục thiếu nhân sự: ngày mới nhất có số liệu (NV đi giao < NV cần) và các ngày dự báo
+            # (NV cần > NV đang có). Biểu đồ trên cộng mọi bưu cục nên không thấy bưu cục nào thiếu.
+            def _ten(b):
+                return str(b).replace("(QBI) ", "")
+            _thuc = moi.assign(_l=moi["NV cần"] - moi["NV đi giao"])
+            _thuc = _thuc[_thuc["_l"] > 0].set_index("Bưu Cục")
+            _d = (db_bc.assign(_l=db_bc["NV cần"] - db_bc["NV hiện có"]) if not g_db.empty else pd.DataFrame())
+            _d = _d[_d["_l"] > 0] if not _d.empty else _d
+            dong_thieu = []
+            for bc_t in sorted(set(_thuc.index) | set(_d["Bưu Cục"] if not _d.empty else []),
+                               key=lambda x: -(float(_thuc["_l"].get(x, 0)) * 100
+                                               + (float(_d.loc[_d["Bưu Cục"] == x, "_l"].max()) if not _d.empty
+                                                  and (_d["Bưu Cục"] == x).any() else 0))):
+                phan = []
+                if bc_t in _thuc.index:
+                    r = _thuc.loc[bc_t]
+                    phan.append(f"ngày {pd.Timestamp(n_moi):%d/%m} thiếu **{fmt_int(r['_l'])}** NV "
+                                f"(cần {fmt_int(r['NV cần'])}, đi giao {fmt_int(r['NV đi giao'])})")
+                g = _d[_d["Bưu Cục"] == bc_t].sort_values("Ngày") if not _d.empty else _d
+                if len(g):
+                    lo, hi = int(g["_l"].min()), int(g["_l"].max())
+                    d_hi = pd.Timestamp(g.loc[g["_l"].idxmax(), "Ngày"])
+                    phan.append(f"dự báo thiếu **{lo if lo == hi else f'{lo}–{hi}'}** NV trong {len(g)} ngày ("
+                                + ", ".join(f"{pd.Timestamp(x):%d/%m}" for x in g["Ngày"]) + ")"
+                                + (f", nhiều nhất ngày {d_hi:%d/%m}" if lo != hi else "")
+                                + f"; đang có {fmt_int(g['NV hiện có'].iloc[0])} NV")
+                dong_thieu.append(f"- **{_ten(bc_t)}**: " + " · ".join(phan))
+            if dong_thieu:
+                st.warning("**Bưu cục thiếu nhân sự** (NV cần theo hàng về so với NV đi giao / đang có)\n\n"
+                           + "\n".join(dong_thieu), icon="⚠️")
+            else:
+                st.success(f"Không bưu cục nào thiếu nhân viên đi giao ngày {pd.Timestamp(n_moi):%d/%m}"
+                           + (" và các ngày dự báo." if not g_db.empty else "."), icon="✅")
             with st.expander("Cách tính nhân sự cần", key="exp_ev_ns_can"):
                 st.markdown("Hàng về: Volume sheet GTC tổng · Đơn gán, GTC, NV đi giao: sheet Năng suất nhân viên · "
                             "NV cần = hàng về ÷ hàng về mỗi NV (định mức), làm tròn lên. Ngày dự báo: hàng về dự kiến = "
