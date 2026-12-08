@@ -5717,10 +5717,12 @@ if PAGE == "van_hanh":
                                             textposition="inside", insidetextanchor="end",
                                             textfont=dict(color="#1F2A44", **LABEL_FONT)))
                     if t_gtc_vh:
-                        fig_ss.add_hline(y=t_gtc_vh, line_color=DANGER, line_dash="dash",
-                                         annotation_text=f"{kpi_ten()} {kpi_txt(t_gtc_vh)}%",
-                                         annotation_position="top right", annotation_bgcolor="#FFFFFF",
-                                         annotation_font=dict(color=DANGER, size=11))
+                        # Không ghi chữ trên đường KPI (đè lên nhãn số ở đỉnh cột khi cột sát KPI): tên KPI ở chú thích.
+                        # layer="below": đường KPI nằm dưới cột, không gạch ngang qua nhãn số trong cột.
+                        fig_ss.add_hline(y=t_gtc_vh, line_color=DANGER, line_dash="dash", layer="below")
+                        fig_ss.add_trace(go.Scatter(x=[None], y=[None], mode="lines", hoverinfo="skip",
+                                                    name=f"{kpi_ten()} {kpi_txt(t_gtc_vh)}%",
+                                                    line=dict(color=DANGER, dash="dash")))
                     vals = [v for v in nay + truoc if pd.notna(v)] + ([t_gtc_vh] if t_gtc_vh else [])
                     fig_ss.update_layout(barmode="group", height=430, title="%GTC theo ca: kỳ này · cùng kỳ · KPI",
                                          legend=dict(orientation="h", y=-0.15))
