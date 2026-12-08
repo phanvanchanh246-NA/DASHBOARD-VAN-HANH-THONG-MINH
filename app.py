@@ -1236,6 +1236,17 @@ def clear_sheet_cache() -> None:
         _SHEET_CACHE.clear()
 
 
+def _phone_text(v) -> str:
+    """Một ô số điện thoại về dạng chữ: bỏ '.0' và dấu cách, thêm số 0 đầu cho số 9 chữ số; ô trống thành ''."""
+    if v is None or (not isinstance(v, str) and pd.isna(v)):
+        return ""
+    t = str(v).strip()
+    if re.fullmatch(r"\d+\.0", t):
+        t = t[:-2]
+    t = re.sub(r"[\s.\-]", "", t)
+    return "0" + t if re.fullmatch(r"[1-9]\d{8}", t) else t
+
+
 def _fetch_sheet(key: str) -> pd.DataFrame:
     """Đọc 1 sheet, chuẩn hóa cột Ngày / Bưu Cục, ép kiểu số cho các cột còn lại.
 
@@ -1260,9 +1271,14 @@ def _fetch_sheet(key: str) -> pd.DataFrame:
     df["Bưu Cục"] = (df[bcol].astype(str).str.strip().str.replace(r"^\d+\s*-\s*", "", regex=True)
                      if bcol else "Chưa phân loại")
 
+    # Số điện thoại: Google Sheet lưu dạng số nên CSV mất số 0 đầu (0945762447 → 945762447) và app từng
+    # hiển thị "945,762,447". Giữ dạng chữ và thêm lại số 0 cho số 9 chữ số.
+    phone_cols = [c for c in df.columns if norm(c) in {"sdt", "so dien thoai", "dien thoai", "phone", "so dt"}]
+    for col in phone_cols:
+        df[col] = df[col].map(_phone_text)
     keep_text = {pick_col(df, [[h]]) for h in TEXT_HINTS}
     for col in df.columns:
-        if col in {dcol, bcol, "Ngày", "Bưu Cục"} or df[col].dtype.kind in "if":
+        if col in {dcol, bcol, "Ngày", "Bưu Cục", *phone_cols} or df[col].dtype.kind in "if":
             continue
         # pick_col chỉ trả cột ĐẦU TIÊN khớp; cột tên đúng bằng từ gợi ý (vd. "Nơi vi phạm" đứng sau
         # "ID Nơi vi phạm") cũng phải giữ dạng chữ.
@@ -1848,6 +1864,18 @@ def nguyen_nhan_gtc(bc: str, ngay) -> str:
               "chính người đó (sheet Năng suất nhân viên).</span></div>")
 
 
+def na_dash(df: pd.DataFrame, fmts: dict) -> tuple[pd.DataFrame, dict]:
+    """st.dataframe ghi ô trống (NaN/None) thành chữ "None". Với các cột số có ô trống, đổi sẵn thành chữ theo
+    `fmts` ({cột: mẫu printf, vd. "%.2f%%"}), ô trống ghi "–", và trả column_config canh phải cho các cột đó."""
+    out, cfg = df.copy(), {}
+    for c, f in fmts.items():
+        if c in out.columns and out[c].isna().any():
+            v = pd.to_numeric(out[c], errors="coerce")
+            out[c] = ["–" if pd.isna(x) else f % x for x in v]
+            cfg[c] = st.column_config.TextColumn(c, alignment="right")
+    return out, cfg
+
+
 def html_table(headers: list[str], rows: list[list[str]], caption: str = "") -> str:
     th = "".join(f"<th>{esc(h)}</th>" for h in headers)
     body = ""
@@ -1981,8 +2009,9 @@ COL_LTC = CAT[2]         # đơn LTC: xanh ngọc
 
 def two_row_fig(x, bars: list, lines: list, title: str, target: float | None = None, hib: bool = True,
                 line_pct: bool = True, line_title: str = "Tỷ lệ (%)", bar_title: str = "Số đơn",
-                barmode: str = "group", line_fmt=None, height: int = 500):
-    """Thay biểu đồ hai trục: hàng trên là ĐƯỜNG (tỷ lệ / tiền) với trục được phóng theo dữ liệu và đường KPI,
+                barmode: str = "group", line_fmt=None, height: int = 500, target_name: str | None = None):
+    """`target_name`: tên đường mốc (mặc định là tên KPI vận hành; mốc riêng như "Mục tiêu NV" thì truyền vào).
+    Thay biểu đồ hai trục: hàng trên là ĐƯỜNG (tỷ lệ / tiền) với trục được phóng theo dữ liệu và đường KPI,
     hàng dưới là CỘT (số đơn) trục từ 0; hai hàng dùng chung trục ngày.
     bars: [(tên, y, màu)], lines: [(tên, y, màu, ký hiệu)]."""
     fmt = line_fmt or (pct_label if line_pct else money_label)
@@ -2006,7 +2035,7 @@ def two_row_fig(x, bars: list, lines: list, title: str, target: float | None = N
     if target and xs:
         tat_ca.append(target)
         fig.add_trace(go.Scatter(x=[xs[0], xs[-1]], y=[target, target], mode="lines",
-                                 name=f"{kpi_ten()} {kpi_txt(target)}{'%' if line_pct else ''}", hoverinfo="skip",
+                                 name=f"{target_name or kpi_ten()} {kpi_txt(target)}{'%' if line_pct else ''}", hoverinfo="skip",
                                  line=KPI_LINE),
                       row=1, col=1)
     rng = zoom_range(tat_ca, line_pct)
@@ -5243,6 +5272,8 @@ if PAGE == "tong_quan":
                     (("ODR TikTok", p_odr["n"], t_odr_ov, True, "cam kết đúng hạn với sàn, thấp là bị phạt"), p_odr["has_n"]),
                     (("OPR TikTok", p_opr["n"], t_opr_ov, True, "lấy hàng đúng hạn với sàn"), p_opr["has_n"]),
                     (("Tỷ lệ trả hàng", p_tra["n"], t_tra_ov, False, "đơn quay đầu về kho"), p_tra["has_n"]),
+                    # Ô GTB có mốc KPI và tô đỏ khi thiếu, nên cảnh báo cũng phải xét GTB.
+                    (("GTB thu tiền", p_gtb["n"], t_gtb_ov, True, "đơn giao thất bại vẫn thu được tiền"), p_gtb["has_n"]),
                 ) if has]
                 # Mỗi chỉ số: khung số liệu theo bưu cục và cách đọc mốc KPI riêng của từng bưu cục,
                 # để cảnh báo ghi rõ bưu cục nào kéo chỉ số chung xuống.
@@ -5253,6 +5284,7 @@ if PAGE == "tong_quan":
                     "ODR TikTok": (M_ODR, lambda b: kpi_target([["odr"]], 98.0, bc=b)),
                     "OPR TikTok": (M_OPR, lambda b: kpi_target([["opr"]], 100.0, bc=b)),
                     "Tỷ lệ trả hàng": (M_TRA, lambda b: kpi_target([["tra hang"], ["tra"]], 5.0, bc=b)),
+                    "GTB thu tiền": (M_GTB, lambda b: kpi_target([["gtb"]], 0.0, bc=b)),
                 }
 
                 def bc_note(name: str, hib: bool) -> str:
@@ -5268,7 +5300,8 @@ if PAGE == "tong_quan":
                     txt = f" Bưu cục {'thấp nhất' if hib else 'cao nhất'}: <b>{esc(x['bc'])}</b> ({x['v']:,.2f}%)."
                     return txt
                 tab_of = {"GTC tổng": "GTC tổng", "GTC TikTok": "TikTok Shop", "ODR TikTok": "TikTok Shop",
-                          "OPR TikTok": "TikTok Shop", "Tỷ lệ trả hàng": "Trả hàng & GTB"}
+                          "OPR TikTok": "TikTok Shop", "Tỷ lệ trả hàng": "Trả hàng & GTB",
+                          "GTB thu tiền": "Trả hàng & GTB"}
                 issues = []
                 for name, actual, target, hib, why in checks:
                     if not target:
@@ -5362,8 +5395,11 @@ if PAGE == "tong_quan":
                     f"{'CẦN XỬ LÝ' if n_cao_bc else 'THEO DÕI'}</span>"
                     f"<b>{len(bw)}</b> bưu cục có %GTC dưới KPI từ {int(bcw_days)} ngày liên tiếp, "
                     f"<b>{n_cao_bc}</b> bưu cục mức Cao.</div>", unsafe_allow_html=True)
+                bw_hien, bw_cfg = na_dash(bw.drop(columns=["_tu_ngay", "_score"]),
+                                          {"%GTC ngày cuối": "%.2f%%", "%GTC 7 ngày": "%.2f%%",
+                                           "%GTC 7 ngày trước": "%.2f%%", "% Gán 7 ngày": "%.2f%%"})
                 chon_bc = st.dataframe(
-                    bw.drop(columns=["_tu_ngay", "_score"]), width="stretch", hide_index=True,
+                    bw_hien, width="stretch", hide_index=True,
                     on_select="rerun", selection_mode="single-row", key="tbl_bc_warn",
                     column_config={
                         "Số ngày liên tiếp dưới KPI": st.column_config.NumberColumn(format="%d ngày"),
@@ -5373,7 +5409,7 @@ if PAGE == "tong_quan":
                         "KPI": st.column_config.NumberColumn(format="%.0f%%"),
                         "% Gán 7 ngày": st.column_config.NumberColumn(format="%.2f%%"),
                         "Sản lượng 7 ngày": st.column_config.NumberColumn(format="%,d"),
-                        "Ngày dữ liệu cuối": st.column_config.DateColumn(format="DD/MM/YYYY")})
+                        "Ngày dữ liệu cuối": st.column_config.DateColumn(format="DD/MM/YYYY"), **bw_cfg})
                 dong_bc = [i for i in chon_bc.selection.rows if 0 <= i < len(bw)]
                 if dong_bc:
                     r_bc = bw.iloc[dong_bc[0]]
@@ -5684,8 +5720,8 @@ if PAGE == "van_hanh":
                     vals = [v for v in nay + truoc if pd.notna(v)] + ([t_gtc_vh] if t_gtc_vh else [])
                     fig_ss.update_layout(barmode="group", height=430, title="%GTC theo ca: kỳ này · cùng kỳ · KPI",
                                          legend=dict(orientation="h", y=-0.15))
-                    fig_ss.update_yaxes(ticksuffix="%", range=[max(0, min(vals) - 15) if vals else 0,
-                                                               min(105, max(vals) + 8) if vals else 100])
+                    # Biểu đồ CỘT phải bắt đầu từ 0: cắt trục ở 35% làm cột 51% trông chỉ bằng 1/3 cột 83%.
+                    fig_ss.update_yaxes(ticksuffix="%", range=[0, min(105, max(vals) + 8) if vals else 100])
                     plot_chart(fig_ss, width="stretch")
                 with cF:
                     fig_sl = go.Figure()
@@ -5985,7 +6021,7 @@ if PAGE == "kinh_doanh":
                     cnt = (pheu_df.groupby(status_col).size().reset_index(name="Số lượng")
                            .sort_values("Số lượng", ascending=False))
                     st.dataframe(cnt, width="stretch", hide_index=True,
-                                 height=min(72 + 54 * len(cnt), 460))
+                                 height=min(38 + 35 * len(cnt) + 3, 460))   # vừa đủ số dòng, không thừa dòng trống
                     st.markdown(metric_card("Tổng khách trong phễu", f"{fmt_int(len(pheu_df))}", None,
                                             sub="tất cả trạng thái"), unsafe_allow_html=True)
                 else:
@@ -6003,7 +6039,10 @@ if PAGE == "kinh_doanh":
                     st.markdown(metric_card("Khách hàng tiềm năng chờ chốt", f"{fmt_int(len(tn_show))}",
                                             None, accent=True, sub="đang trong danh sách"),
                                 unsafe_allow_html=True)
-                    st.dataframe(tn_show, width="stretch", hide_index=True, height=340)
+                    # Ô chữ để trống (vd. khách chưa có SĐT) thì để trống, không để st.dataframe ghi "None".
+                    _txt = tn_show.select_dtypes(include="object").columns
+                    st.dataframe(tn_show.assign(**{c: tn_show[c].fillna("") for c in _txt}),
+                                 width="stretch", hide_index=True, height=340)
                     st.download_button("TẢI CSV DANH SÁCH",
                                        tn_show.to_csv(index=False).encode("utf-8-sig"),
                                        "khach_hang_tiem_nang.csv", "text/csv", key="dl_tn", on_click="ignore")
@@ -6022,7 +6061,9 @@ if PAGE == "kinh_doanh":
                 note("Không có khách hàng mới trong khoảng ngày đã chọn.")
             else:
                 khm = khm.drop(columns=[c for c in khm.columns if khm[c].isna().all()])
-                st.dataframe(khm, width="stretch", hide_index=True, height=min(72 + 36 * len(khm), 400),
+                _txt = khm.select_dtypes(include="object").columns
+                st.dataframe(khm.assign(**{c: khm[c].fillna("") for c in _txt}),
+                             width="stretch", hide_index=True, height=min(72 + 36 * len(khm), 400),
                              column_config={"Ngày": st.column_config.DateColumn(format="DD/MM/YYYY")})
 
         with _sub_tab3[2]:
@@ -6107,15 +6148,18 @@ if PAGE == "canh_bao_ns":
                         f"<b>{len(hr)}</b> nhân viên cần chú ý, trong đó <b>{n_cao}</b> người mức Cao "
                         f"(nhiều cảnh báo cùng lúc hoặc lệch nặng).</div>", unsafe_allow_html=True)
                     # Khóa không bắt đầu bằng "hr_": bảng có chọn dòng không cho gán lại giá trị qua session_state.
+                    hr_hien, hr_cfg = na_dash(hr.drop(columns=["_tags", "_flags", "_score", "_ma"]),
+                                              {"%GTC 7 ngày": "%.2f%%", "%GTC 7 ngày trước": "%.2f%%",
+                                               "Gán TB/ngày": "%.0f"})
                     chon = st.dataframe(
-                        hr.drop(columns=["_tags", "_flags", "_score", "_ma"]), width="stretch", hide_index=True,
+                        hr_hien, width="stretch", hide_index=True,
                         on_select="rerun", selection_mode="single-row", key="tbl_hr_staff",
                         column_config={
                             "%GTC 7 ngày": st.column_config.NumberColumn(format="%.2f%%"),
                             "%GTC 7 ngày trước": st.column_config.NumberColumn(format="%.2f%%"),
                             "Gán TB/ngày": st.column_config.NumberColumn(format="%.0f"),
                             "Ngày làm cuối": st.column_config.DateColumn(format="DD/MM/YYYY"),
-                            "Cảnh báo": st.column_config.TextColumn(width="large")})
+                            "Cảnh báo": st.column_config.TextColumn(width="large"), **hr_cfg})
                     dong = [i for i in chon.selection.rows if 0 <= i < len(hr)]
                     if dong:
                         r_nv = hr.iloc[dong[0]]
@@ -6325,12 +6369,13 @@ def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca
     ten_ca = "tổng các ca" if ca_pick not in ca_ds else ca_pick
     mau_r = mau_ca.get(ca_pick, PRIMARY)
     fig = two_row_fig(ng["Ngày"], [("Sản lượng gán", ng["t"], COL_VOL), ("Sản lượng GTC", ng["g"], PRIMARY)],
-                      [("%GTC", ng["r"], mau_r, "circle")], f"Sản lượng gán, GTC và %GTC từng ngày · {ten_ca}", 80.0)
+                      [("%GTC", ng["r"], mau_r, "circle")], f"Sản lượng gán, GTC và %GTC từng ngày · {ten_ca}", 80.0,
+                      target_name="Mục tiêu NV (Đạt)")
     plot_chart(fig, width="stretch")
     st.caption("Nguồn: sheet Năng suất nhân viên theo ca. Sản lượng gán = Tổng đơn, sản lượng GTC = Tổng đơn GTC, "
                "%GTC = GTC ÷ gán của "
                + ("cả hai ca cộng lại" if ca_pick not in ca_ds else ca_pick) + " (mọi nhân viên trong bộ lọc); "
-               "đường đứt là mục tiêu 80%.")
+               "đường đứt là mức Đạt 80% của nhân viên (khác KPI vận hành của bưu cục).")
 
 
 if PAGE == "nang_suat":
@@ -6591,11 +6636,18 @@ if PAGE == "nang_suat":
                         _dinh_dang.update({f"{ten_n} · Gán": fmt_int, f"{ten_n} · GTC": fmt_int,
                                            f"{ten_n} · %GTC": "{:.2f}%" if _ca == "T" else "{:.1f}%"})
                     _mau_xl = {ten: mau for _, ten, mau in XEP_LOAI}
-                    _sty = (bang.style.format(_dinh_dang, na_rep="–")
+                    # st.dataframe tự ghi ô trống thành "None" (bỏ qua na_rep của Styler), nên đổi sẵn các cột số
+                    # thành chữ: ô không làm ca đó ghi "–" như chú thích dưới bảng.
+                    _tong_pct = pd.to_numeric(bang["Tổng · %GTC"], errors="coerce")
+                    for _col, _f in _dinh_dang.items():
+                        _v = pd.to_numeric(bang[_col], errors="coerce")
+                        bang[_col] = ["–" if pd.isna(v) else (_f(v) if callable(_f) else _f.format(v)) for v in _v]
+                        cfg[_col] = st.column_config.TextColumn(_col, alignment="right")
+                    _sty = (bang.style
                             .map(lambda v: f"color: {_mau_xl.get(str(v)[2:], '')}; font-weight: 700",
                                  subset=["Đánh giá"])
-                            .map(lambda v: f"color: {xep_loai(v)[1]}; font-weight: 700" if pd.notna(v) else "",
-                                 subset=["Tổng · %GTC"])
+                            .apply(lambda s: [f"color: {xep_loai(v)[1]}; font-weight: 700" if pd.notna(v) else ""
+                                              for v in _tong_pct], subset=["Tổng · %GTC"])
                             .map(lambda v: "color: #C2255C; font-weight: 600" if "⬆" in str(v) else "",
                                  subset=["Nhân viên"]))
                     st.dataframe(_sty, width="stretch", hide_index=True, column_config=cfg,
