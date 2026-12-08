@@ -2530,7 +2530,7 @@ def render_rank_image_ca(rows: pd.DataFrame, ca_ds: list[str], title: str, subti
     x_ca0 = x_name + (360 + (170 if co_tag else 0)) * S         # mép trái nhóm ca đầu tiên (rộng thêm cho nhãn Bứt phá)
     gap = 16 * S
     x_t0 = x_ca0 + (w_nhom + gap) * n_ca                        # mép trái nhóm Tổng
-    w_xl = 190 * S                                              # cột Xếp loại (chấm màu + tên bậc)
+    w_xl = 190 * S                                              # cột Đánh giá (chấm màu + tên bậc)
     W = x_t0 + w_nhom + 24 * S + w_xl + PAD
     HEAD_H, TH_H, ROW_H, FOOT_H = 170 * S, 96 * S, 62 * S, 70 * S
     n = len(rows)
@@ -2577,7 +2577,7 @@ def render_rank_image_ca(rows: pd.DataFrame, ca_ds: list[str], title: str, subti
         d.text((r2, y_c), "GTC", font=f_th, fill=c_primary, anchor="rm")
         d.text((r3, y_c), "%GTC", font=f_th, fill=c_primary, anchor="rm")
     x_xl = x_t0 + w_nhom + 24 * S
-    d.text((x_xl, y_c), "XẾP LOẠI", font=f_th, fill=c_primary, anchor="lm")
+    d.text((x_xl, y_c), "ĐÁNH GIÁ", font=f_th, fill=c_primary, anchor="lm")
     f_tag = _font(True, 17 * S)
     c_bp = _rgb("#C2255C")
     y = y0 + TH_H
@@ -6526,7 +6526,7 @@ if PAGE == "nang_suat":
                 medals = ["🥇", "🥈", "🥉"]
                 rank.insert(0, "Hạng", [f"{medals[i]} {i+1}" if i < 3 else str(i + 1)
                                         for i in range(len(rank))])
-                rank["Xếp loại"] = [xep_loai(v)[0] for v in rank["%GTC"]]
+                rank["Đánh giá"] = [xep_loai(v)[0] for v in rank["%GTC"]]
                 # ⬆ Bứt phá: BUT_PHA_TOP người tăng %GTC nhiều nhất so với kỳ liền trước cùng số ngày (cùng ca đang lọc).
                 # Cả kỳ này và kỳ trước phải đủ _san đơn gán, để không so trên một nền quá nhỏ.
                 _n_ngay = (pd.Timestamp(b_ns) - pd.Timestamp(a_ns)).days + 1
@@ -6578,10 +6578,10 @@ if PAGE == "nang_suat":
                     bang = pd.DataFrame({"Hạng": rank["Hạng"], "Nhân viên": [
                         f"{t}  ⬆ Bứt phá +{v:.1f}" if pd.notna(v) else t
                         for t, v in zip(ca_full["Nhân viên"], ca_full["but_pha"])]})
-                    bang["Xếp loại"] = ["● " + v for v in rank["Xếp loại"]]
+                    bang["Đánh giá"] = ["● " + v for v in rank["Đánh giá"]]
                     cfg = {"Hạng": st.column_config.TextColumn("Hạng", pinned=True, width="small"),
                            "Nhân viên": st.column_config.TextColumn("Nhân viên", pinned=True, width="medium"),
-                           "Xếp loại": st.column_config.TextColumn("Xếp loại", pinned=True, width="small")}
+                           "Đánh giá": st.column_config.TextColumn("Đánh giá", pinned=True, width="small")}
                     _dinh_dang = {}
                     for _ca in ca_list + ["T"]:
                         ten_n = "Tổng" if _ca == "T" else _ca
@@ -6593,7 +6593,7 @@ if PAGE == "nang_suat":
                     _mau_xl = {ten: mau for _, ten, mau in XEP_LOAI}
                     _sty = (bang.style.format(_dinh_dang, na_rep="–")
                             .map(lambda v: f"color: {_mau_xl.get(str(v)[2:], '')}; font-weight: 700",
-                                 subset=["Xếp loại"])
+                                 subset=["Đánh giá"])
                             .map(lambda v: f"color: {xep_loai(v)[1]}; font-weight: 700" if pd.notna(v) else "",
                                  subset=["Tổng · %GTC"])
                             .map(lambda v: "color: #C2255C; font-weight: 600" if "⬆" in str(v) else "",
@@ -6602,7 +6602,7 @@ if PAGE == "nang_suat":
                                  height=min(38 + 35 * len(bang) + 3, 720))
                     st.caption(f"Xếp theo {'tổng các ca' if ca_pick == 'Tất cả ca' else ca_pick}. Cột theo ca và "
                                "Tổng lấy từ sheet Năng suất nhân viên theo ca (Tổng = cộng các ca); ô – là không "
-                               "làm ca đó. Xếp loại theo %GTC dùng để xếp hạng: ● Xuất sắc ≥ 90% · "
+                               "làm ca đó. Đánh giá theo %GTC dùng để xếp hạng: ● Xuất sắc ≥ 90% · "
                                "● Đạt 80–90% · ● Cố lên 70–80% · ● Cảnh báo < 70%. ⬆ Bứt phá: "
                                f"{BUT_PHA_TOP} người tăng %GTC nhiều nhất (điểm %) so với {_n_ngay} ngày liền trước "
                                f"({_pa:%d/%m} – {_pb:%d/%m}).")
@@ -6634,7 +6634,7 @@ if PAGE == "nang_suat":
                             ca_anh, ca_list, "BẢNG XẾP HẠNG NHÂN VIÊN THEO %GTC" + ca_txt.upper(),
                             f"{a_ns:%d/%m/%Y} – {b_ns:%d/%m/%Y}  ·  Bưu cục: {bc_ns}  ·  xếp theo "
                             + ("tổng các ca" if ca_pick == "Tất cả ca" else ca_pick),
-                            "Xếp loại: Xuất sắc ≥ 90% · Đạt 80–90% · Cố lên 70–80% · Cảnh báo < 70%  ·  Bứt phá: tăng "
+                            "Đánh giá: Xuất sắc ≥ 90% · Đạt 80–90% · Cố lên 70–80% · Cảnh báo < 70%  ·  Bứt phá: tăng "
                             f"%GTC nhiều nhất so với {_n_ngay} ngày trước  ·  {len(ca_anh)}/{len(rank)} nhân viên  ·  "
                             f"Dữ liệu đến {REF_DATE:%d/%m/%Y}", None if ca_pick == "Tất cả ca" else ca_pick)
                     return render_rank_image(
