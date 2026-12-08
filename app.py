@@ -1864,6 +1864,13 @@ def nguyen_nhan_gtc(bc: str, ngay) -> str:
               "chính người đó (sheet Năng suất nhân viên).</span></div>")
 
 
+def vn_so(df: pd.DataFrame, cols) -> "pd.io.formats.style.Styler":
+    """Hiện các cột số `cols` theo kiểu Việt Nam (1.073.500) ở MỌI máy. format="localized" của Streamlit theo
+    ngôn ngữ trình duyệt nên máy tiếng Anh ra "1,073,500". Styler chỉ đổi chữ hiển thị, giá trị vẫn là số
+    nên bấm tiêu đề cột vẫn sắp xếp đúng. Cột trong column_config không được đặt `format` (sẽ đè lên)."""
+    return df.style.format({c: (lambda v: "" if pd.isna(v) else fmt_int(v)) for c in cols if c in df.columns})
+
+
 def na_dash(df: pd.DataFrame, fmts: dict) -> tuple[pd.DataFrame, dict]:
     """st.dataframe ghi ô trống (NaN/None) thành chữ "None". Với các cột số có ô trống, đổi sẵn thành chữ theo
     `fmts` ({cột: mẫu printf, vd. "%.2f%%"}), ô trống ghi "–", và trả column_config canh phải cho các cột đó."""
@@ -3619,12 +3626,10 @@ def luong_low_warning(LN: pd.DataFrame, a, b) -> None:
         "Ngày công": low["n"], "Tổng lương (đ)": low["t"].round(0),
         "Lương TB/ngày (đ)": low["tb"].round(0), "Trung vị BC/ngày (đ)": low["med"].round(0),
         "Lý do": ly_do}).reset_index(drop=True)
-    so = st.column_config.NumberColumn(format="localized")
     # Khóa không bắt đầu bằng tiền tố bộ lọc: bảng có chọn dòng không cho gán lại giá trị qua session_state.
-    chon = st.dataframe(bang, hide_index=True, width="stretch", on_select="rerun",
-                        selection_mode="single-row", key="tbl_luong_low",
-                        column_config={k: so for k in ("Ngày công", "Tổng lương (đ)", "Lương TB/ngày (đ)",
-                                                       "Trung vị BC/ngày (đ)")})
+    chon = st.dataframe(vn_so(bang, ("Ngày công", "Tổng lương (đ)", "Lương TB/ngày (đ)", "Trung vị BC/ngày (đ)")),
+                        hide_index=True, width="stretch", on_select="rerun",
+                        selection_mode="single-row", key="tbl_luong_low")
     dong = [i for i in chon.selection.rows if 0 <= i < len(low)]
     if dong:
         r = low.iloc[dong[0]]
@@ -5399,7 +5404,7 @@ if PAGE == "tong_quan":
                                           {"%GTC ngày cuối": "%.2f%%", "%GTC 7 ngày": "%.2f%%",
                                            "%GTC 7 ngày trước": "%.2f%%", "% Gán 7 ngày": "%.2f%%"})
                 chon_bc = st.dataframe(
-                    bw_hien, width="stretch", hide_index=True,
+                    vn_so(bw_hien, ("Sản lượng 7 ngày",)), width="stretch", hide_index=True,
                     on_select="rerun", selection_mode="single-row", key="tbl_bc_warn",
                     column_config={
                         "Số ngày liên tiếp dưới KPI": st.column_config.NumberColumn(format="%d ngày"),
@@ -5408,7 +5413,6 @@ if PAGE == "tong_quan":
                         "%GTC 7 ngày trước": st.column_config.NumberColumn(format="%.2f%%"),
                         "KPI": st.column_config.NumberColumn(format="%.0f%%"),
                         "% Gán 7 ngày": st.column_config.NumberColumn(format="%.2f%%"),
-                        "Sản lượng 7 ngày": st.column_config.NumberColumn(format="%,d"),
                         "Ngày dữ liệu cuối": st.column_config.DateColumn(format="DD/MM/YYYY"), **bw_cfg})
                 dong_bc = [i for i in chon_bc.selection.rows if 0 <= i < len(bw)]
                 if dong_bc:
@@ -6041,7 +6045,8 @@ if PAGE == "kinh_doanh":
                                 unsafe_allow_html=True)
                     # Ô chữ để trống (vd. khách chưa có SĐT) thì để trống, không để st.dataframe ghi "None".
                     _txt = tn_show.select_dtypes(include="object").columns
-                    st.dataframe(tn_show.assign(**{c: tn_show[c].fillna("") for c in _txt}),
+                    _tn = tn_show.assign(**{c: tn_show[c].fillna("") for c in _txt})
+                    st.dataframe(vn_so(_tn, [c for c in _tn.columns if pd.api.types.is_float_dtype(_tn[c])]),
                                  width="stretch", hide_index=True, height=340)
                     st.download_button("TẢI CSV DANH SÁCH",
                                        tn_show.to_csv(index=False).encode("utf-8-sig"),
@@ -6659,10 +6664,10 @@ if PAGE == "nang_suat":
                                f"{BUT_PHA_TOP} người tăng %GTC nhiều nhất (điểm %) so với {_n_ngay} ngày liền trước "
                                f"({_pa:%d/%m} – {_pb:%d/%m}).")
                 else:
-                    st.dataframe(rank, width="stretch", hide_index=True,
+                    st.dataframe(vn_so(rank, (col_gan, col_gtc)), width="stretch", hide_index=True,
                                  column_config={
-                                     col_gan: st.column_config.NumberColumn("Đơn gán", format="%,d"),
-                                     col_gtc: st.column_config.NumberColumn("Đơn GTC", format="%,d"),
+                                     col_gan: st.column_config.NumberColumn("Đơn gán"),
+                                     col_gtc: st.column_config.NumberColumn("Đơn GTC"),
                                      "%GTC": st.column_config.ProgressColumn("%GTC", format="%.2f%%",
                                                                              min_value=0, max_value=100)})
                 bt1, bt2, bt3 = st.columns([1.3, 1, 1], vertical_alignment="bottom")
@@ -6926,10 +6931,9 @@ def don_loi_section(bc: str, a, b, t: pd.DataFrame, ky: str, ld: dict) -> None:
         if ds.empty:
             note("Không có đơn lỗi nào trong khoảng ngày đã chọn.")
         else:
-            st.dataframe(ds.sort_values("Ngày kết luận", ascending=False), hide_index=True, width="stretch",
-                         column_config={"Ngày kết luận": st.column_config.DateColumn(format="DD/MM/YYYY"),
-                                        "Giá trị (đ)": st.column_config.NumberColumn(format="%,d"),
-                                        "Đã truy thu (đ)": st.column_config.NumberColumn(format="%,d")})
+            st.dataframe(vn_so(ds.sort_values("Ngày kết luận", ascending=False), ("Giá trị (đ)", "Đã truy thu (đ)")),
+                         hide_index=True, width="stretch",
+                         column_config={"Ngày kết luận": st.column_config.DateColumn(format="DD/MM/YYYY")})
 
 
 def kpi_cong_ty(bc: str, a, b) -> None:
@@ -7515,21 +7519,31 @@ if PAGE == "thi_dua":
                     show["Nhân Viên"] = show["Nhân Viên"].map(staff_label)
                     show["Hạng Thưởng"] = show["Hạng Thưởng"].map(
                         lambda h: f"{medals[int(h)]} {int(h)}" if pd.notna(h) else "—")
-                    cols_order = ["Xếp Hạng Tổng", "Nhân Viên", "Bưu Cục", "Gán", "GTC",
-                                  col_now, col_prev, "Tỷ Lệ Cải Thiện",
-                                  "Xếp Hạng Gán", "Xếp Hạng %GTC", "Xếp Hạng Cải Thiện",
-                                  "Tổng Điểm", "Đủ ĐK (≥80%)", "Hạng Thưởng", "Thưởng"]
+                    # Tiêu chí xếp hạng (Tổng điểm và 3 thứ hạng thành phần) đứng ngay sau tên: trước đây nằm
+                    # khuất bên phải nên người hạng 6 có %GTC 96% trông như bị xếp sai so với hạng 1 có 89%.
+                    cols_order = ["Xếp Hạng Tổng", "Nhân Viên", "Tổng Điểm",
+                                  "Xếp Hạng %GTC", "Xếp Hạng Cải Thiện", "Xếp Hạng Gán",
+                                  "Đủ ĐK (≥80%)", "Hạng Thưởng", "Thưởng", "Bưu Cục",
+                                  col_now, col_prev, "Tỷ Lệ Cải Thiện", "Gán", "GTC"]
                     show = show[cols_order]
+                    st.caption("Xếp theo **Tổng điểm** = trung bình thứ hạng của 3 tiêu chí (%GTC · Cải thiện · Số đơn "
+                               "gán); điểm **càng nhỏ càng tốt**, hòa điểm thì ai %GTC cao hơn đứng trước. "
+                               "Chi tiết ở tab Thể lệ.")
                     st.dataframe(
-                        show, width="stretch", hide_index=True, height=560,
+                        vn_so(show, ("Gán", "GTC")), width="stretch", hide_index=True, height=560,
                         column_config={
-                            "Xếp Hạng Tổng": st.column_config.NumberColumn("Hạng", format="%d", width="small"),
-                            "Gán": st.column_config.NumberColumn("Tổng Đơn Gán", format="%,d"),
-                            "GTC": st.column_config.NumberColumn("Tổng Đơn GTC", format="%,d"),
+                            "Xếp Hạng Tổng": st.column_config.NumberColumn("Hạng", format="%d", width="small",
+                                                                           pinned=True),
+                            "Nhân Viên": st.column_config.TextColumn("Nhân Viên", pinned=True),
+                            "Xếp Hạng %GTC": st.column_config.NumberColumn("Hạng %GTC", format="%d"),
+                            "Xếp Hạng Cải Thiện": st.column_config.NumberColumn("Hạng Cải Thiện", format="%d"),
+                            "Xếp Hạng Gán": st.column_config.NumberColumn("Hạng Số Gán", format="%d"),
+                            "Gán": st.column_config.NumberColumn("Tổng Đơn Gán"),
+                            "GTC": st.column_config.NumberColumn("Tổng Đơn GTC"),
                             col_now: st.column_config.NumberColumn(col_now, format="%.2f%%"),
                             col_prev: st.column_config.NumberColumn(col_prev, format="%.2f%%"),
                             "Tỷ Lệ Cải Thiện": st.column_config.NumberColumn("Cải Thiện", format="%+.2f%%"),
-                            "Tổng Điểm": st.column_config.NumberColumn("Tổng Điểm", format="%.2f"),
+                            "Tổng Điểm": st.column_config.NumberColumn("Tổng Điểm", format="%.2f", pinned=True),
                         })
                     ti1, ti2, ti3 = st.columns([1.3, 1, 1], vertical_alignment="bottom")
                     with ti1:
@@ -7857,13 +7871,11 @@ def truy_thu_page() -> None:
     t = t.sort_values("Phải truy thu (đ)", ascending=False).reset_index(drop=True)
     if "Ngày nghỉ việc" in t.columns:
         t["Ngày nghỉ việc"] = t["Ngày nghỉ việc"].replace({"-": "", "nan": ""})
-    so = st.column_config.NumberColumn(format="localized")
     cot = ["Nhân viên", "Phải truy thu (đ)", "Còn phải thu (đ)", "Đã truy thu (đ)", "Số khoản", "Bưu cục"]
     t = t[cot + [k for k in t.columns if k not in cot]]
-    st.dataframe(t, hide_index=True, width="stretch",
-                 column_config={**{k: so for k in ("Số khoản", "Phải truy thu (đ)", "Đã truy thu (đ)",
-                                                   "Còn phải thu (đ)")},
-                                "Nhân viên": st.column_config.TextColumn(pinned=True)})
+    st.dataframe(vn_so(t, ("Số khoản", "Phải truy thu (đ)", "Đã truy thu (đ)", "Còn phải thu (đ)")),
+                 hide_index=True, width="stretch",
+                 column_config={"Nhân viên": st.column_config.TextColumn(pinned=True)})
 
     section("Theo loại truy thu")
     hinh = (d.pivot_table(index="_loai", columns=c["hinh_thuc"], values="_phai", aggfunc="sum",
@@ -7874,9 +7886,9 @@ def truy_thu_page() -> None:
     if c["ma_don"]:
         bl["Mã đơn hàng"] = ds_ma_don("_loai").reindex(bl.index).fillna("")
     bl.insert(0, "Loại truy thu", bl.index)
-    st.dataframe(bl.reset_index(drop=True), hide_index=True, width="stretch",
-                 column_config={**{k: so for k in bl.columns if k.endswith("(đ)") or k == "Số khoản"},
-                                "Tỷ trọng": st.column_config.NumberColumn(format="%.1f%%")})
+    st.dataframe(vn_so(bl.reset_index(drop=True), [k for k in bl.columns if k.endswith("(đ)") or k == "Số khoản"]),
+                 hide_index=True, width="stretch",
+                 column_config={"Tỷ trọng": st.column_config.NumberColumn(format="%.1f%%")})
 
     section(f"Chi tiết {len(d)} khoản truy thu")
     cols = ["Ngày", c["nv"], "_phai", "_con", "_da", c["ma_don"], "Bưu Cục", c["loai"], c["hinh_thuc"]]
@@ -7884,10 +7896,9 @@ def truy_thu_page() -> None:
           .rename(columns={"Ngày": "Ngày kết luận", "Bưu Cục": "Bưu cục", "_phai": "Phải truy thu (đ)",
                            "_da": "Đã truy thu (đ)", "_con": "Còn phải thu (đ)"}))
     ct[c["nv"]] = ct[c["nv"]].map(staff_label)
-    st.dataframe(ct, hide_index=True, width="stretch",
+    st.dataframe(vn_so(ct, [k for k in ct.columns if k.endswith("(đ)")]), hide_index=True, width="stretch",
                  column_config={"Ngày kết luận": st.column_config.DateColumn(format="DD/MM/YYYY"),
-                                c["nv"]: st.column_config.TextColumn(pinned=True),
-                                **{k: so for k in ct.columns if k.endswith("(đ)")}})
+                                c["nv"]: st.column_config.TextColumn(pinned=True)})
 
 
 if PAGE == "truy_thu":
