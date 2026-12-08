@@ -91,10 +91,10 @@ LINE = "#E9ECEF"
 PRIMARY_SOFT = "#CFE8F5"
 
 # ── Màu chuỗi dữ liệu (nhóm / danh mục) ─────────────────────────────────
-# Thứ tự cố định, không xoay vòng. Đã chạy bộ kiểm tra màu: 6 màu tách nhau ở MỌI cặp kể cả với người mù màu
-# (ΔE CVD thấp nhất 8,5, mắt thường 15,7; ba màu đầu: 13,3 / 21,6). Xanh lá / đỏ / cam trạng thái (SUCCESS,
+# Thứ tự cố định, không xoay vòng. Đã chạy bộ kiểm tra màu (validate_palette): 6 màu cạnh nhau tách rõ kể cả với
+# người mù màu (ΔE CVD thấp nhất 12,6; mắt thường 26,3). Xanh lá / đỏ / cam trạng thái (SUCCESS,
 # DANGER, ACCENT) dành cho đạt / không đạt / cảnh báo, không dùng làm màu chuỗi.
-CAT = ["#0077B6", "#E8590C", "#00B894", "#7048E8", "#F2A600", "#C2255C"]
+CAT = ["#257DE0", "#F47230", "#00B894", "#6A4CE2", "#F2A600", "#E24D8B"]   # xanh dương · cam · ngọc · tím · vàng · hồng
 # Mỗi bưu cục một màu CỐ ĐỊNH ở mọi biểu đồ (lọc bưu cục khác cũng không đổi màu): 3 màu đầu của CAT.
 BC_COLOR: dict[str, str] = {}
 
@@ -2009,7 +2009,10 @@ def zoom_range(values, pct: bool = True, pad_min: float = 2.0) -> list[float] | 
 
 
 KPI_LINE = dict(color="#495057", width=1.5, dash="dash")    # đường KPI: nét đứt xám đậm (đỏ dành cho "không đạt")
-COL_VOL = "#9EC5E0"      # cột sản lượng: xanh nhạt
+COL_VOL = "#B8C1CC"      # cột sản lượng / đơn gán: xám trung tính, để cột GTC (xanh) nổi rõ bên cạnh
+COL_MAIN = CAT[0]        # chuỗi chính của biểu đồ (đường %GTC, cột kỳ này…); PRIMARY giữ cho tiêu đề / giao diện
+COL_GTC = COL_MAIN       # cột đơn GTC: xanh dương
+COL_PREV = "#B8C1CC"     # kỳ trước / cùng kỳ: xám (kỳ này mang màu)
 COL_GAN = CAT[3]         # % gán: tím
 COL_LTC = CAT[2]         # đơn LTC: xanh ngọc
 
@@ -2146,7 +2149,7 @@ def _combo_fig(g: pd.DataFrame, title, bar_name, line_name, target, gan, max_lab
     if gan is not None and not gan.empty:
         d = d.merge(gan[["Ngày", "Giá Trị"]].rename(columns={"Giá Trị": "gan"}), on="Ngày", how="left")
     d = d.sort_values("Ngày")
-    lines = [(line_name, d["r"], PRIMARY, "circle")]
+    lines = [(line_name, d["r"], COL_MAIN, "circle")]
     if "gan" in d:
         lines.append(("% Gán đơn", d["gan"], COL_GAN, "diamond"))
     return two_row_fig(d["Ngày"], [(bar_name, d["Trọng Số"], COL_VOL)], lines, title, target, True)
@@ -3484,7 +3487,7 @@ def luong_don_fig(g: pd.DataFrame, title: str = "Tổng lương, đơn GTC và L
         return _luong_gan_fig(g, "%GTC, tổng lương, đơn gán, GTC và LTC theo ngày"
                               if title == "Tổng lương, đơn GTC và LTC theo ngày" else title)
     # Hàng trên: tổng lương (trục tiền phóng theo dữ liệu); hàng dưới: đơn GTC và đơn LTC từ 0.
-    fig = two_row_fig(g["Ngày"], [("Đơn GTC", g["GTC"], PRIMARY), ("Đơn LTC", g["LTC"], COL_LTC)],
+    fig = two_row_fig(g["Ngày"], [("Đơn GTC", g["GTC"], COL_GTC), ("Đơn LTC", g["LTC"], COL_LTC)],
                       [("Tổng lương (đ)", g["Lương"], SUCCESS, "circle")], title,
                       line_pct=False, line_title="Tổng lương (đ)", height=480)
     return fig
@@ -3497,10 +3500,10 @@ def _luong_gan_fig(g: pd.DataFrame, title: str):
     r = np.where(gan > 0, pd.to_numeric(g["GTC"], errors="coerce") / gan.where(gan > 0) * 100, np.nan)
     fig = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[0.3, 0.3, 0.4], vertical_spacing=0.06)
     # Hàng 1: %GTC (trục phóng theo dữ liệu)
-    fig.add_trace(go.Scatter(x=x, y=r, name="% GTC", mode="lines+markers+text", line=dict(color=PRIMARY, width=3),
+    fig.add_trace(go.Scatter(x=x, y=r, name="% GTC", mode="lines+markers+text", line=dict(color=COL_MAIN, width=3),
                              marker=dict(size=7, line=dict(width=1.5, color="#FFF")),
                              text=key_labels(r, pct_label), textposition="top center", cliponaxis=False,
-                             textfont=dict(color=PRIMARY, **LABEL_FONT),
+                             textfont=dict(color=COL_MAIN, **LABEL_FONT),
                              hovertemplate="%{x|%d/%m}<br>%GTC %{y:.2f}%<extra></extra>"), row=1, col=1)
     rng = zoom_range(r, True)
     fig.update_yaxes(title_text="%GTC", ticksuffix="%", row=1, col=1, **({"range": rng} if rng else {}))
@@ -3517,7 +3520,7 @@ def _luong_gan_fig(g: pd.DataFrame, title: str):
         fig.update_yaxes(tickvals=tv, ticktext=[money_label(v) for v in tv], row=2, col=1)
     # Hàng 3: số đơn, trục từ 0
     nhieu = len(g) > 10
-    cot = [("Đơn gán", gan, COL_VOL), ("Đơn GTC", g["GTC"], PRIMARY), ("Đơn LTC", g["LTC"], COL_LTC)]
+    cot = [("Đơn gán", gan, COL_VOL), ("Đơn GTC", g["GTC"], COL_GTC), ("Đơn LTC", g["LTC"], COL_LTC)]
     for name, y, color in cot:
         fig.add_trace(go.Bar(x=x, y=y, name=name, marker_color=color, marker_line_width=0,
                              text=point_labels(y, num_label), textposition="outside", cliponaxis=False,
@@ -3555,7 +3558,7 @@ def luong_staff_chart(ma: str, a, b):
     ns = ns.reindex(days)
     luong = luong.reindex(days)
     # Hàng trên: lương ngày (trục tiền phóng theo dữ liệu); hàng dưới: đơn gán / đơn GTC từ 0.
-    fig = two_row_fig(days, [("Đơn gán", ns["Gán"], COL_VOL), ("Đơn GTC", ns["GTC"], PRIMARY)],
+    fig = two_row_fig(days, [("Đơn gán", ns["Gán"], COL_VOL), ("Đơn GTC", ns["GTC"], COL_GTC)],
                       [("Lương ngày (đ)", luong, SUCCESS, "circle")], "Đơn gán · GTC · Lương ngày",
                       line_pct=False, line_title="Lương (đ)", height=480)
     return fig
@@ -4263,10 +4266,10 @@ def hr_staff_chart(daily: pd.DataFrame, ma: str, ref: pd.Timestamp, low: float, 
     fig = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[0.36, 0.3, 0.34], vertical_spacing=0.06)
     x = d["Ngày"]
     # Hàng 1: %GTC + ngưỡng cảnh báo (trục phóng theo dữ liệu)
-    fig.add_trace(go.Scatter(x=x, y=d["r"], name="% GTC", mode="lines+markers+text", line=dict(color=PRIMARY, width=3),
+    fig.add_trace(go.Scatter(x=x, y=d["r"], name="% GTC", mode="lines+markers+text", line=dict(color=COL_MAIN, width=3),
                              marker=dict(size=7, line=dict(width=1.5, color="#FFF")),
                              text=key_labels(d["r"], pct_label, low, True), textposition="top center",
-                             textfont=dict(color=PRIMARY, **LABEL_FONT), cliponaxis=False,
+                             textfont=dict(color=COL_MAIN, **LABEL_FONT), cliponaxis=False,
                              hovertemplate="%{x|%d/%m}<br>%GTC %{y:.2f}%<extra></extra>"), row=1, col=1)
     fig.add_trace(go.Scatter(x=[x.iloc[0], x.iloc[-1]], y=[low, low], mode="lines", hoverinfo="skip",
                              name=f"Ngưỡng cảnh báo {low:g}%", line=KPI_LINE), row=1, col=1)
@@ -4290,7 +4293,7 @@ def hr_staff_chart(daily: pd.DataFrame, ma: str, ref: pd.Timestamp, low: float, 
         fig.update_yaxes(tickvals=tv, ticktext=[f"{v / 1000:,.0f}k".replace(",", ".") for v in tv], row=2, col=1)
     # Hàng 3: đơn gán / đơn GTC, trục từ 0
     nhieu = len(d) > 10
-    for name, y, color in (("Đơn gán", d["Gán"], COL_VOL), ("Đơn GTC", d["GTC"], PRIMARY)):
+    for name, y, color in (("Đơn gán", d["Gán"], COL_VOL), ("Đơn GTC", d["GTC"], COL_GTC)):
         fig.add_trace(go.Bar(x=x, y=y, name=name, marker_color=color, marker_line_width=0,
                              text=point_labels(y, num_label), textposition="outside", cliponaxis=False,
                              textangle=-90 if nhieu else 0, textfont=dict(color=MUTED, **LABEL_FONT),
@@ -5511,9 +5514,9 @@ if PAGE == "tong_quan":
             section(f"Diễn biến các chỉ số vận hành — 30 ngày gần nhất ({fmt_ky(w30, REF_DATE)})")
             # Small multiples 2×2: mỗi chỉ số một ô riêng, trục phóng riêng, đường KPI riêng; nhãn chỉ ở điểm cuối,
             # cao nhất, thấp nhất và các ngày không đạt KPI (ODR ~99% và trả hàng ~6% không còn chung một trục).
-            series = [("%GTC tổng", daily(sl(g_gtc, w30, REF_DATE)), PRIMARY, t_gtc_ov, True),
-                      ("%GTC TikTok", daily(sl(g_tts, w30, REF_DATE)), PRIMARY, t_tts_ov, True),
-                      ("ODR TikTok", daily(sl(g_odr, w30, REF_DATE)), PRIMARY, t_odr_ov, True),
+            series = [("%GTC tổng", daily(sl(g_gtc, w30, REF_DATE)), COL_MAIN, t_gtc_ov, True),
+                      ("%GTC TikTok", daily(sl(g_tts, w30, REF_DATE)), COL_MAIN, t_tts_ov, True),
+                      ("ODR TikTok", daily(sl(g_odr, w30, REF_DATE)), COL_MAIN, t_odr_ov, True),
                       ("Tỷ lệ trả hàng (càng thấp càng tốt)", daily(sl(g_tra, w30, REF_DATE)), DANGER, t_tra_ov, False)]
             series = [x for x in series if not x[1].empty]
             # KPI theo đúng tháng của từng ngày (30 ngày có thể vắt qua 2 tháng, mỗi tháng một mốc).
@@ -5717,12 +5720,12 @@ if PAGE == "van_hanh":
                     nay = [tong_ca(g_ca, c)[1] for c in ca_list_ky]
                     truoc = [tong_ca(g_ca_ck, c)[1] for c in ca_list_ky]
                     fig_ss.add_trace(go.Bar(x=ca_list_ky, y=nay, name=f"Kỳ này {fmt_ky(a_vh, b_vh)}",
-                                            marker_color=PRIMARY, text=[pct_label(v) if pd.notna(v) else ""
+                                            marker_color=COL_GTC, text=[pct_label(v) if pd.notna(v) else ""
                                                                         for v in nay],
                                             textposition="inside", insidetextanchor="end",
                                             textfont=dict(color="#FFFFFF", **LABEL_FONT)))
                     fig_ss.add_trace(go.Bar(x=ca_list_ky, y=truoc, name=f"Cùng kỳ {ky_ck_ca}",
-                                            marker_color="#9DB8D9", text=[pct_label(v) if pd.notna(v) else ""
+                                            marker_color=COL_PREV, text=[pct_label(v) if pd.notna(v) else ""
                                                                           for v in truoc],
                                             textposition="inside", insidetextanchor="end",
                                             textfont=dict(color="#1F2A44", **LABEL_FONT)))
@@ -5744,10 +5747,10 @@ if PAGE == "van_hanh":
                     sl_nay = [tong_ca(g_ca, c)[0] for c in ca_list_ky]
                     sl_truoc = [tong_ca(g_ca_ck, c)[0] for c in ca_list_ky]
                     fig_sl.add_trace(go.Bar(x=ca_list_ky, y=sl_nay, name=f"Kỳ này {fmt_ky(a_vh, b_vh)}",
-                                            marker_color=PRIMARY, text=[num_label(v) for v in sl_nay],
+                                            marker_color=COL_GTC, text=[num_label(v) for v in sl_nay],
                                             textposition="outside", cliponaxis=False))
                     fig_sl.add_trace(go.Bar(x=ca_list_ky, y=sl_truoc, name=f"Cùng kỳ {ky_ck_ca}",
-                                            marker_color="#9DB8D9", text=[num_label(v) if v else ""
+                                            marker_color=COL_PREV, text=[num_label(v) if v else ""
                                                                           for v in sl_truoc],
                                             textposition="outside", cliponaxis=False))
                     fig_sl.update_layout(barmode="group", height=430, title="Sản lượng theo ca: kỳ này · cùng kỳ",
@@ -5807,7 +5810,7 @@ if PAGE == "van_hanh":
             # 2.4 ODR TTS
             section("ODR TikTok Shop — cam kết giao đúng hạn với sàn")
             period_cards(scope(M_ODR, bc_vh), b_vh, "%", True, "wavg", "ODR", target=t_odr_vh)
-            line_chart(cs(M_ODR), "Tỷ lệ ODR theo ngày", PRIMARY, "%", t_odr_vh)
+            line_chart(cs(M_ODR), "Tỷ lệ ODR theo ngày", COL_MAIN, "%", t_odr_vh)
 
             # 2.4b OPR TTS
             section("OPR TikTok Shop — lấy hàng đúng hạn")
@@ -5974,7 +5977,7 @@ if PAGE == "kinh_doanh":
                 plot_kd = d_kd_range.groupby("Ngày", as_index=False)["Giá Trị"].sum()
                 # Mốc tham chiếu: mục tiêu tháng chia đều cho số ngày trong tháng; cột thấp hơn mốc tô nhạt đỏ.
                 muc_ngay = target_dt / days_total if target_dt else 0.0
-                mau_kd = [PRIMARY if (not muc_ngay or v >= muc_ngay) else "#E8A1A8" for v in plot_kd["Giá Trị"]]
+                mau_kd = [COL_MAIN if (not muc_ngay or v >= muc_ngay) else "#E8A1A8" for v in plot_kd["Giá Trị"]]
                 fig_kd = px.bar(plot_kd, x="Ngày", y="Giá Trị", title="Doanh thu theo ngày")
                 fig_kd.update_traces(marker_color=mau_kd, marker_line_width=0,
                                      text=point_labels(plot_kd["Giá Trị"], money_label),
@@ -6383,7 +6386,7 @@ def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca
     # Sản lượng gán, sản lượng GTC (cột) và %GTC (đường) từng ngày: theo ca đang chọn, Tất cả ca = tổng các ca
     x = d if ca_pick not in ca_ds else d[d["_ca"] == ca_pick]
     ten_ca = "tổng các ca" if ca_pick not in ca_ds else ca_pick
-    mau_r = mau_ca.get(ca_pick, PRIMARY)
+    mau_r = mau_ca.get(ca_pick, COL_MAIN)
     if theo_nv:
         # Một bưu cục: mỗi nhân viên một nhóm cột (gán, GTC) + điểm %GTC, xếp %GTC cao -> thấp.
         x = x.assign(_ma=x[c_nv].map(staff_id))
@@ -6394,7 +6397,7 @@ def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca
         ng["nhan"] = ng["ten"].astype(str).map(lambda v: staff_label(v).split(" · ", 1)[-1])
         _trung = ng["nhan"].duplicated(keep=False)
         ng.loc[_trung, "nhan"] = ng.loc[_trung, "nhan"] + " (" + ng.loc[_trung, "_ma"].astype(str).str[-4:] + ")"
-        fig = two_row_fig(ng["nhan"], [("Sản lượng gán", ng["t"], COL_VOL), ("Sản lượng GTC", ng["g"], PRIMARY)],
+        fig = two_row_fig(ng["nhan"], [("Sản lượng gán", ng["t"], COL_VOL), ("Sản lượng GTC", ng["g"], COL_GTC)],
                           [("%GTC", ng["r"], mau_r, "circle")],
                           f"Sản lượng gán, GTC và %GTC theo nhân viên · {ten_ca} · {ky}", 80.0,
                           target_name="Mục tiêu NV (Đạt)", x_date=False, height=560)
@@ -6403,7 +6406,7 @@ def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca
     else:
         ng = x.groupby("Ngày").agg(t=("_t", "sum"), g=("_g", "sum")).reset_index()
         ng["r"] = ng["g"] / ng["t"] * 100
-        fig = two_row_fig(ng["Ngày"], [("Sản lượng gán", ng["t"], COL_VOL), ("Sản lượng GTC", ng["g"], PRIMARY)],
+        fig = two_row_fig(ng["Ngày"], [("Sản lượng gán", ng["t"], COL_VOL), ("Sản lượng GTC", ng["g"], COL_GTC)],
                           [("%GTC", ng["r"], mau_r, "circle")], f"Sản lượng gán, GTC và %GTC từng ngày · {ten_ca}",
                           80.0, target_name="Mục tiêu NV (Đạt)")
     plot_chart(fig, width="stretch")
@@ -7086,7 +7089,7 @@ def _kpi_cong_ty(bc: str, a, b) -> None:
         bc_kpi_bar(t.rename(columns={"tra": "v", "k_tra": "kpi"}), "%FD (trả hàng) theo bưu cục", False, ky)
     g3, g4 = st.columns(2)
     with g3:
-        line_chart(sl(is_ca12(scope(M_CA, bc)), a, b), "Diễn biến %GTC Sameday", PRIMARY, "%", k_gtc)
+        line_chart(sl(is_ca12(scope(M_CA, bc)), a, b), "Diễn biến %GTC Sameday", COL_MAIN, "%", k_gtc)
     with g4:
         line_chart(sl(scope(M_TRA, bc), a, b), "Diễn biến %FD (trả hàng)", DANGER, "%", k_tra, hib=False)
 
@@ -7872,7 +7875,7 @@ def truy_thu_page() -> None:
                 .sort_values())
         fig_nv = go.Figure(go.Bar(
             x=g_nv.values, y=[ten_nv.get(m, m) for m in g_nv.index], orientation="h",
-            marker_color=PRIMARY, text=[money_label(v) for v in g_nv.values],
+            marker_color=COL_MAIN, text=[money_label(v) for v in g_nv.values],
             textposition="outside", cliponaxis=False,
             hovertemplate="%{y}<br>%{x:,.0f} đ<extra></extra>"))
         fig_nv.update_layout(title="Top 10 nhân viên bị truy thu nhiều nhất",
@@ -8212,7 +8215,7 @@ def kiem_soat_page() -> None:
               .fillna({"lap": 0}).reset_index().sort_values("n"))
         fig_bc = go.Figure()
         fig_bc.add_trace(go.Bar(x=pb["n"], y=pb["Bưu Cục"], orientation="h", name="Lượt ghi",
-                                marker_color=[mau_bc(b) or PRIMARY for b in pb["Bưu Cục"]],
+                                marker_color=[mau_bc(b) or COL_MAIN for b in pb["Bưu Cục"]],
                                 text=[f"{fmt_int(n)} lượt · {fmt_int(m)} mã · {fmt_int(l)} đơn từ 2 ngày"
                                       for n, m, l in zip(pb["n"], pb["ma"], pb["lap"])],
                                 textposition="outside", cliponaxis=False,
@@ -8751,7 +8754,7 @@ def event_page() -> None:
             st.markdown(v, unsafe_allow_html=True)
         g = nvf.sort_values("Tải so với ngưỡng", na_position="first")
         mau_cb = {"Quá tải": DANGER, "Sát ngưỡng": ACCENT, "Còn dư tải": SUCCESS}
-        mau = [next((m for k, m in mau_cb.items() if c.startswith(k)), PRIMARY) for c in g["Cảnh báo"]]
+        mau = [next((m for k, m in mau_cb.items() if c.startswith(k)), COL_MAIN) for c in g["Cảnh báo"]]
         ten = g["Nhân viên"].map(esc)
         fig = go.Figure()
         fig.add_trace(go.Bar(y=ten, x=g["GTB chuyển sang"], orientation="h", name="GTB hôm nay gán lại",
@@ -8908,10 +8911,10 @@ def event_page() -> None:
             # Các ngày dự báo (sau ngày mới nhất có số liệu): chỉ hiện khi khoảng xem tới ngày mới nhất.
             g_db = (db_bc.groupby("Ngày")[["NV cần", "NV hiện có", "Hàng về dự kiến"]].sum().reset_index()
                     if not db_bc.empty and pd.Timestamp(b_ev) >= db["n0"] else pd.DataFrame())
-            fig2.add_trace(go.Bar(x=g2["Ngày"], y=g2["NV đi giao"], name="NV đi giao", marker_color=PRIMARY_SOFT,
+            fig2.add_trace(go.Bar(x=g2["Ngày"], y=g2["NV đi giao"], name="NV đi giao", marker_color=COL_VOL,
                                   offsetgroup="co", text=[fmt_int(v) for v in g2["NV đi giao"]],
                                   textposition="outside", cliponaxis=False))
-            fig2.add_trace(go.Bar(x=g2["Ngày"], y=g2["NV cần"], name="NV cần (theo hàng về)", marker_color=PRIMARY,
+            fig2.add_trace(go.Bar(x=g2["Ngày"], y=g2["NV cần"], name="NV cần (theo hàng về)", marker_color=COL_MAIN,
                                   offsetgroup="can", text=[fmt_int(v) if pd.notna(v) else "" for v in g2["NV cần"]],
                                   textposition="outside", cliponaxis=False))
             dinh = [g2[["NV đi giao", "NV cần"]].to_numpy(dtype=float)]
