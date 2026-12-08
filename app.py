@@ -2016,19 +2016,25 @@ COL_LTC = CAT[2]         # đơn LTC: xanh ngọc
 
 def two_row_fig(x, bars: list, lines: list, title: str, target: float | None = None, hib: bool = True,
                 line_pct: bool = True, line_title: str = "Tỷ lệ (%)", bar_title: str = "Số đơn",
-                barmode: str = "group", line_fmt=None, height: int = 500, target_name: str | None = None):
+                barmode: str = "group", line_fmt=None, height: int = 500, target_name: str | None = None,
+                x_date: bool = True):
     """`target_name`: tên đường mốc (mặc định là tên KPI vận hành; mốc riêng như "Mục tiêu NV" thì truyền vào).
     Thay biểu đồ hai trục: hàng trên là ĐƯỜNG (tỷ lệ / tiền) với trục được phóng theo dữ liệu và đường KPI,
     hàng dưới là CỘT (số đơn) trục từ 0; hai hàng dùng chung trục ngày.
     bars: [(tên, y, màu)], lines: [(tên, y, màu, ký hiệu)]."""
     fmt = line_fmt or (pct_label if line_pct else money_label)
+    x = list(x)
+    if x_date and len(x) == 1:
+        # Một ngày: trục ngày làm cột mảnh như sợi chỉ (không thấy cột) -> ghi ngày thành chữ, trục dạng nhãn.
+        x, x_date = [pd.Timestamp(x[0]).strftime("%d/%m")], False
+    hx = "%{x|%d/%m}" if x_date else "%{x}"
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.55, 0.45], vertical_spacing=0.07)
     nhieu = len(list(x)) > 10
     for name, y, color in bars:
         fig.add_trace(go.Bar(x=x, y=y, name=name, marker_color=color, marker_line_width=0,
                              text=point_labels(y, num_label), textposition="outside", cliponaxis=False,
                              textangle=-90 if nhieu else 0, textfont=dict(color=MUTED, **LABEL_FONT),
-                             hovertemplate="%{x|%d/%m}<br>" + name + " %{y:,.0f}<extra></extra>"), row=2, col=1)
+                             hovertemplate=hx + "<br>" + name + " %{y:,.0f}<extra></extra>"), row=2, col=1)
     tat_ca = []
     for name, y, color, sym in lines:
         yy = list(y)
@@ -2037,7 +2043,7 @@ def two_row_fig(x, bars: list, lines: list, title: str, target: float | None = N
                                  marker=dict(size=7, symbol=sym, line=dict(width=1.5, color="#FFF")),
                                  text=key_labels(yy, fmt, target, hib), textposition="top center",
                                  textfont=dict(color=color, **LABEL_FONT), cliponaxis=False,
-                                 hovertemplate="%{x|%d/%m}<br>" + name + " %{y:,.2f}<extra></extra>"), row=1, col=1)
+                                 hovertemplate=hx + "<br>" + name + " %{y:,.2f}<extra></extra>"), row=1, col=1)
     xs = list(x)
     if target and xs:
         tat_ca.append(target)
@@ -2055,6 +2061,10 @@ def two_row_fig(x, bars: list, lines: list, title: str, target: float | None = N
                 for _, y, _ in bars] + [1.0])
     fig.update_yaxes(title_text=bar_title, row=2, col=1, range=[0, bmax * 1.3])
     fig.update_layout(title=title, height=height, barmode=barmode, bargap=0.25)
+    if not x_date:
+        fig.update_xaxes(type="category")
+    if len(x) == 1:
+        fig.update_layout(bargap=0.6)      # một nhóm cột: không để cột tràn hết chiều ngang
     return fig
 
 
@@ -6318,8 +6328,9 @@ def ca_canh_bao(d_all: pd.DataFrame, c_tong: str, c_gtc: str, ca_ds: list[str], 
 
 
 def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca_pick: str,
-                d_all: pd.DataFrame | None = None, ref=None) -> None:
-    """GTC theo ca (sheet Năng suất nhân viên theo ca): ô %GTC từng ca và cả hai ca, biểu đồ sản lượng gán, GTC
+                d_all: pd.DataFrame | None = None, ref=None, theo_nv: bool = False) -> None:
+    """`theo_nv`: đang chọn một bưu cục -> biểu đồ theo từng nhân viên thay vì theo ngày.
+    GTC theo ca (sheet Năng suất nhân viên theo ca): ô %GTC từng ca và cả hai ca, biểu đồ sản lượng gán, GTC
     và %GTC từng ngày (theo ca đang chọn, Tất cả ca = tổng). %GTC = tổng GTC ÷ tổng đơn, không lấy trung bình các ngày."""
     d = d.assign(_ca=d["Ca"].astype(str).str.strip(),
                  _t=pd.to_numeric(d[c_tong], errors="coerce").fillna(0),
@@ -6371,18 +6382,37 @@ def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca
 
     # Sản lượng gán, sản lượng GTC (cột) và %GTC (đường) từng ngày: theo ca đang chọn, Tất cả ca = tổng các ca
     x = d if ca_pick not in ca_ds else d[d["_ca"] == ca_pick]
-    ng = x.groupby("Ngày").agg(t=("_t", "sum"), g=("_g", "sum")).reset_index()
-    ng["r"] = ng["g"] / ng["t"] * 100
     ten_ca = "tổng các ca" if ca_pick not in ca_ds else ca_pick
     mau_r = mau_ca.get(ca_pick, PRIMARY)
-    fig = two_row_fig(ng["Ngày"], [("Sản lượng gán", ng["t"], COL_VOL), ("Sản lượng GTC", ng["g"], PRIMARY)],
-                      [("%GTC", ng["r"], mau_r, "circle")], f"Sản lượng gán, GTC và %GTC từng ngày · {ten_ca}", 80.0,
-                      target_name="Mục tiêu NV (Đạt)")
+    if theo_nv:
+        # Một bưu cục: mỗi nhân viên một nhóm cột (gán, GTC) + điểm %GTC, xếp %GTC cao -> thấp.
+        x = x.assign(_ma=x[c_nv].map(staff_id))
+        ng = x.groupby("_ma").agg(t=("_t", "sum"), g=("_g", "sum"), ten=(c_nv, "last")).reset_index()
+        ng["r"] = ng["g"] / ng["t"] * 100
+        ng = ng.sort_values("r", ascending=False)
+        # Trục ghi tên (bỏ mã cho gọn); trùng tên thì thêm 4 số cuối mã để phân biệt.
+        ng["nhan"] = ng["ten"].astype(str).map(lambda v: staff_label(v).split(" · ", 1)[-1])
+        _trung = ng["nhan"].duplicated(keep=False)
+        ng.loc[_trung, "nhan"] = ng.loc[_trung, "nhan"] + " (" + ng.loc[_trung, "_ma"].astype(str).str[-4:] + ")"
+        fig = two_row_fig(ng["nhan"], [("Sản lượng gán", ng["t"], COL_VOL), ("Sản lượng GTC", ng["g"], PRIMARY)],
+                          [("%GTC", ng["r"], mau_r, "circle")],
+                          f"Sản lượng gán, GTC và %GTC theo nhân viên · {ten_ca} · {ky}", 80.0,
+                          target_name="Mục tiêu NV (Đạt)", x_date=False, height=560)
+        fig.update_xaxes(tickangle=-40, row=2, col=1)
+        fig.update_layout(margin=dict(b=150), legend=dict(orientation="h", y=-0.42))
+    else:
+        ng = x.groupby("Ngày").agg(t=("_t", "sum"), g=("_g", "sum")).reset_index()
+        ng["r"] = ng["g"] / ng["t"] * 100
+        fig = two_row_fig(ng["Ngày"], [("Sản lượng gán", ng["t"], COL_VOL), ("Sản lượng GTC", ng["g"], PRIMARY)],
+                          [("%GTC", ng["r"], mau_r, "circle")], f"Sản lượng gán, GTC và %GTC từng ngày · {ten_ca}",
+                          80.0, target_name="Mục tiêu NV (Đạt)")
     plot_chart(fig, width="stretch")
     st.caption("Nguồn: sheet Năng suất nhân viên theo ca. Sản lượng gán = Tổng đơn, sản lượng GTC = Tổng đơn GTC, "
                "%GTC = GTC ÷ gán của "
-               + ("cả hai ca cộng lại" if ca_pick not in ca_ds else ca_pick) + " (mọi nhân viên trong bộ lọc); "
-               "đường đứt là mức Đạt 80% của nhân viên (khác KPI vận hành của bưu cục).")
+               + ("cả hai ca cộng lại" if ca_pick not in ca_ds else ca_pick)
+               + (" của từng nhân viên trong cả khoảng ngày, xếp %GTC cao → thấp; " if theo_nv
+                  else " (mọi nhân viên trong bộ lọc); ")
+               + "đường đứt là mức Đạt 80% của nhân viên (khác KPI vận hành của bưu cục).")
 
 
 if PAGE == "nang_suat":
@@ -6552,7 +6582,8 @@ if PAGE == "nang_suat":
             if co_ca and not CA_rng.empty:
                 _ca_all = filter_staff(CA_DF, c_nv_ca)
                 gtc_theo_ca(CA_rng, c_nv_ca, c_tong_ca, c_gtc_ca, fmt_ky(a_ns, b_ns), ca_pick, _ca_all,
-                            min(pd.Timestamp(b_ns), CA_rng["Ngày"].max()))
+                            min(pd.Timestamp(b_ns), CA_rng["Ngày"].max()),
+                            theo_nv=bc_ns != "Tất cả" and nv_ns == "Tất cả")
             elif co_ca:
                 note("Sheet Năng suất nhân viên theo ca chưa có số liệu trong khoảng ngày đã chọn.")
             # Bảng xếp hạng: Tất cả ca dùng sheet Năng suất nhân viên như trước; chọn một ca thì dùng sheet theo ca
