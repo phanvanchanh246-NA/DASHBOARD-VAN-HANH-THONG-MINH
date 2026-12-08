@@ -90,6 +90,47 @@ MUTED = "#6C757D"
 LINE = "#E9ECEF"
 PRIMARY_SOFT = "#CFE8F5"
 
+# ── Màu chuỗi dữ liệu (nhóm / danh mục) ─────────────────────────────────
+# Thứ tự cố định, không xoay vòng. Đã chạy bộ kiểm tra màu: 6 màu tách nhau ở MỌI cặp kể cả với người mù màu
+# (ΔE CVD thấp nhất 8,5, mắt thường 15,7; ba màu đầu: 13,3 / 21,6). Xanh lá / đỏ / cam trạng thái (SUCCESS,
+# DANGER, ACCENT) dành cho đạt / không đạt / cảnh báo, không dùng làm màu chuỗi.
+CAT = ["#0077B6", "#E8590C", "#00B894", "#7048E8", "#F2A600", "#C2255C"]
+# Mỗi bưu cục một màu CỐ ĐỊNH ở mọi biểu đồ (lọc bưu cục khác cũng không đổi màu): 3 màu đầu của CAT.
+BC_COLOR: dict[str, str] = {}
+
+
+def mau_bc(name) -> str | None:
+    """Màu cố định của bưu cục có trong `name` (vd. '(QBI) Phong Nha', '(QBI) Phong Nha (dự báo)'); None nếu
+    không phải tên bưu cục."""
+    n = norm(str(name or ""))
+    if not n or not BC_COLOR:
+        return None
+    if n in BC_COLOR:
+        return BC_COLOR[n]
+    for k, c in sorted(BC_COLOR.items(), key=lambda kv: -len(kv[0])):
+        ten = re.sub(r"^qbi ", "", k)           # tên không kèm mã vùng: 'Phong Nha (thực)'
+        if k in n or re.search(rf"(^| ){re.escape(ten)}( |$)", n):
+            return c
+    return None
+
+
+def _to_mau_bc(fig) -> None:
+    """Tô lại theo màu cố định mọi đường / cột mang tên bưu cục (đường, điểm, chữ cùng màu)."""
+    for tr in fig.data:
+        if tr.type not in ("scatter", "bar"):
+            continue
+        c = mau_bc(tr.name) or mau_bc(getattr(tr, "legendgroup", None))
+        if not c:
+            continue
+        if tr.type == "scatter":
+            tr.line.color = c
+        mk = tr.marker.color
+        if mk is None or isinstance(mk, str):
+            tr.marker.color = c
+        tf = tr.textfont.color if tr.textfont else None
+        if isinstance(tf, str):
+            tr.textfont.color = c
+
 # ── Khóa API lấy từ biến môi trường ────────────────────────────────────
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
@@ -175,6 +216,134 @@ def _data_dates(fig) -> list:
     return sorted(out)
 
 
+def _zoom_lines(fig) -> None:
+    """Biểu đồ CHỈ có đường (không có cột) và chưa đặt khung trục: trục tung phóng theo dữ liệu (kèm đường
+    KPI / ngưỡng), không ép từ 0. Biểu đồ cột vẫn giữ trục từ 0 (template)."""
+    if not fig.data or any(t.type != "scatter" for t in fig.data):
+        return
+    if fig.layout.yaxis.range is not None or "yaxis2" in fig.layout.to_plotly_json():
+        return      # đã đặt khung trục, hoặc biểu đồ nhiều ô (tự đặt khung từng ô)
+    ys = []
+    for t in fig.data:
+        if t.y is not None:
+            ys += list(t.y)
+    for sh in fig.layout.shapes or []:
+        if sh.y0 is not None and sh.yref in (None, "y"):
+            ys.append(sh.y0)
+    pct = (fig.layout.yaxis.ticksuffix or "") == "%"
+    r = zoom_range(ys, pct)
+    if r:
+        fig.update_yaxes(range=r)
+
+
+def _tach_nhan(fig) -> None:
+    """Xếp nhãn số của biểu đồ ĐƯỜNG cho khỏi đè lên nhau (áp dụng chung khi vẽ mọi biểu đồ đường có nhãn).
+    Mỗi nhãn chọn ghi PHÍA TRÊN hay PHÍA DƯỚI điểm của nó:
+    - ưu tiên: cùng ngày có nhiều đường thì đường cao nhất ghi trên, thấp nhất ghi dưới, đường giữa ghi về phía
+      còn chỗ; một đường thì điểm đỉnh ghi trên, điểm đáy ghi dưới;
+    - nếu phía ưu tiên chạm nhãn đã đặt (của bất kỳ đường nào, kể cả nhãn cách vài ngày) thì sang phía kia;
+      cả hai phía đều chạm thì bỏ nhãn đó (vẫn xem được số khi rê chuột).
+    Biểu đồ nhiều ngày thì chữ nhãn nhỏ lại một cỡ. Chỉ xếp đường có nhãn đặt mặc định "top center";
+    nhãn đã đặt chỗ riêng (vạch KPI, cột...) giữ nguyên."""
+    lay = fig.layout
+    cao = (lay.height or 450) - (lay.margin.t if lay.margin.t is not None else 90) - \
+        (lay.margin.b if lay.margin.b is not None else 70)
+    nhom: dict[tuple[str, str], list[int]] = {}
+    for i, t in enumerate(fig.data):
+        if (t.type != "scatter" or "text" not in (t.mode or "") or t.text is None or t.y is None
+                or isinstance(t.text, str) or len(t.text) != len(t.y)
+                or not (t.textposition is None or t.textposition == "top center")
+                or sum(1 for x in t.text if x) < 2):
+            continue
+        nhom.setdefault((t.xaxis or "x", t.yaxis or "y"), []).append(i)
+    for (xa, ya), ids in nhom.items():
+        ax_y = lay[("yaxis" + ya[1:]) if len(ya) > 1 else "yaxis"]
+        ax_x = lay[("xaxis" + xa[1:]) if len(xa) > 1 else "xaxis"]
+        diem = []        # (x số, y, trace, chỉ số điểm)
+        xs_goc = [x for i in ids for x in fig.data[i].x]
+        # trục ngày -> số ngày; trục số giữ nguyên; trục chữ (tên bưu cục...) -> thứ tự xuất hiện
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ngay_x = (pd.to_datetime(pd.Series(xs_goc, dtype=object), errors="coerce") if xs_goc
+                      else pd.Series(dtype=object))
+        la_ngay = len(xs_goc) > 0 and ngay_x.notna().all() and not all(
+            isinstance(x, (int, float, np.integer, np.floating)) for x in xs_goc)
+        thu_tu = {x: n for n, x in enumerate(dict.fromkeys(map(str, xs_goc)))}
+
+        def so_x(x):
+            if la_ngay:
+                return pd.Timestamp(x).value / 86_400e9
+            if isinstance(x, (int, float, np.integer, np.floating)):
+                return float(x)
+            return float(thu_tu[str(x)])
+        for i in ids:
+            t = fig.data[i]
+            for k, (x, y, tx) in enumerate(zip(t.x, t.y, t.text)):
+                if tx and y is not None and pd.notna(y):
+                    diem.append((so_x(x), float(y), i, k))
+        if not diem:
+            continue
+        ys = [d[1] for d in diem]
+        lo, hi = (ax_y.range if ax_y.range is not None else (min(ys), max(ys)))
+        dom_y = ax_y.domain if ax_y.domain is not None else (0, 1)
+        dom_x = ax_x.domain if ax_x.domain is not None else (0, 1)
+        px_y = max(cao * (dom_y[1] - dom_y[0]), 60) / max(float(hi) - float(lo), 1e-9)
+        x_min, x_max = min(d[0] for d in diem), max(d[0] for d in diem)
+        # Bề ngang ước tính (px), cố ý thiên về HẸP (biểu đồ hay nằm trong cột): nhãn liền ngày tự xen kẽ
+        # trên / dưới; màn rộng thì thừa chỗ chứ không đè.
+        rong = 560.0 * (dom_x[1] - dom_x[0])
+        px_x = rong / max(x_max - x_min, 1e-9)
+        nho = max(len(fig.data[i].y) for i in ids) > 20
+        cao_chu = 12.0 if nho else 13.5               # chiều cao 1 nhãn (px)
+        rong_chu = 5.6 if nho else 6.2                # bề ngang 1 ký tự (px)
+        # ưu tiên trên/dưới
+        uu_tien: dict[tuple[int, int], list[str]] = {}
+        theo_x: dict[float, list] = {}
+        for d in diem:
+            theo_x.setdefault(d[0], []).append(d)
+        for x, ds in theo_x.items():
+            ds.sort(key=lambda d: -d[1])
+            for r, (_, y, i, k) in enumerate(ds):
+                if len(ds) == 1:          # một đường tại ngày này: đỉnh ghi trên, đáy ghi dưới
+                    t = fig.data[i]
+                    ben = [float(t.y[j]) for j in (k - 1, k + 1)
+                           if 0 <= j < len(t.y) and t.y[j] is not None and pd.notna(t.y[j])]
+                    tren = not ben or y >= sum(ben) / len(ben)
+                elif r == 0:
+                    tren = True
+                elif r == len(ds) - 1:
+                    tren = False
+                else:
+                    tren = (ds[r - 1][1] - y) >= (y - ds[r + 1][1])
+                uu_tien[(i, k)] = ["top center", "bottom center"] if tren else ["bottom center", "top center"]
+        # đặt nhãn lần lượt theo ngày; mỗi nhãn tránh mọi nhãn đã đặt (và chính các điểm của đường khác)
+        hop: list[tuple[float, float, float]] = []     # (tâm x px, tâm y px, nửa bề ngang)
+        chon: dict[tuple[int, int], str | None] = {}
+        # chấm điểm của mọi đường: nhãn cũng tránh đè lên chấm của đường khác
+        cham_diem = [((x - x_min) * px_x, (y - float(lo)) * px_y, i) for x, y, i, _ in diem]
+        for x, y, i, k in sorted(diem, key=lambda d: (d[0], -d[1])):
+            cx, cy = (x - x_min) * px_x, (y - float(lo)) * px_y
+            nua = rong_chu * len(str(fig.data[i].text[k])) / 2
+            dat = None
+            for vt in uu_tien[(i, k)]:
+                ty = cy + (cao_chu * 0.8 if vt == "top center" else -cao_chu * 0.8)
+                cham = (any(abs(cx - hx) < nua + hn + 2 and abs(ty - hy) < cao_chu for hx, hy, hn in hop)
+                        or any(j != i and abs(cx - mx) < nua + 3 and abs(ty - my) < cao_chu / 2 + 4
+                               for mx, my, j in cham_diem))
+                if not cham:
+                    dat = vt
+                    hop.append((cx, ty, nua))
+                    break
+            chon[(i, k)] = dat
+        for i in ids:
+            t = fig.data[i]
+            vt = [chon.get((i, k), "top center") for k in range(len(t.text))]
+            t.update(text=[tx if vt[k] is not None else "" for k, tx in enumerate(t.text)],
+                     textposition=[v or "top center" for v in vt])
+            if nho:
+                t.update(textfont_size=min(t.textfont.size or 11, 10))
+
+
 def plot_chart(fig, ky: str | None = None, **kw):
     """Vẽ biểu đồ, kèm dòng thời gian dưới tiêu đề để người xem biết số liệu của khoảng nào.
     Biểu đồ theo ngày tự lấy khoảng từ dữ liệu; biểu đồ theo bưu cục / nhân viên phải truyền `ky`.
@@ -183,13 +352,21 @@ def plot_chart(fig, ky: str | None = None, **kw):
     if ky is None:
         ky = fmt_ky(*rng) if rng else ""
     fig = go.Figure(fig)        # biểu đồ có thể lấy từ bộ nhớ đệm dùng chung: không sửa bản gốc
+    _zoom_lines(fig)
+    _to_mau_bc(fig)
+    try:
+        _tach_nhan(fig)
+    except Exception:  # noqa: BLE001  (xếp nhãn chỉ để dễ đọc; lỗi thì vẽ như cũ)
+        pass
     ngay = _data_dates(fig) if rng and _x_is_date(fig) else []
     if ngay:
         # Trục ngày ghi nhãn ĐÚNG những ngày có số liệu: đủ từng ngày có dữ liệu, KHÔNG ghi ngày trống
         # (ngày nghỉ, ngày sheet chưa có số). Khung trục vừa khít ngày đầu – ngày cuối có dữ liệu.
         n = len(ngay)
+        # chừa lề hai bên đủ cho nửa nhãn số của điểm đầu / cuối (nhãn "72.0%" không bị cắt mép phải)
+        pad = max(timedelta(hours=12), (ngay[-1] - ngay[0]) * 0.035)
         fig.update_xaxes(tickmode="array", tickvals=ngay, ticktext=[f"{d:%d/%m}" for d in ngay],
-                         autorange=False, range=[ngay[0] - timedelta(hours=12), ngay[-1] + timedelta(hours=12)],
+                         autorange=False, range=[ngay[0] - pad, ngay[-1] + pad],
                          tickangle=0 if n <= 14 else (-45 if n <= 40 else -90),
                          tickfont=dict(size=12 if n <= 40 else 10))
     title = fig.layout.title.text if fig.layout.title and fig.layout.title.text else ""
@@ -228,6 +405,8 @@ SHEET_LINKS: dict[str, str] = {
     # Năng suất & Lương
     "ns_luong": "https://docs.google.com/spreadsheets/d/1OemA7cIZM-5AAvsnQuQphNArKw43de27W75Z-Ri6BcQ/edit?gid=2000227799",
     "ns_gtc": "https://docs.google.com/spreadsheets/d/1OemA7cIZM-5AAvsnQuQphNArKw43de27W75Z-Ri6BcQ/edit?gid=1695228663",
+    # Năng suất nhân viên theo ca: Bưu cục | Nhân viên | Ca (CA1/CA2) | Ngày | Tổng đơn | Tổng đơn GTC | % GTC | LT | Chuyến đi
+    "ns_ca": "https://docs.google.com/spreadsheets/d/1lJt4ZXVjIPoUYZF73nsPmVfziJSBXBISUWU1ldSxWH4/edit?gid=1428607068",
     # Lương theo ngày từng nhân viên: Nhân viên | Bưu cục | Thâm niên | Thời gian | Số đơn gán Giao/Lấy |
     # Đơn giao/lấy tính lương | Số ngày đi làm | Lương HH/ ngày | Tổng lương | Lương đảm bảo
     "luong": "https://docs.google.com/spreadsheets/d/1OemA7cIZM-5AAvsnQuQphNArKw43de27W75Z-Ri6BcQ/edit?gid=1747603664",
@@ -264,11 +443,14 @@ SALARY_PARTS = {
 # 1. GIAO DIỆN — CSS TÙY CHỈNH
 # ═══════════════════════════════════════════════════════════════════════
 pio.templates["ghn"] = go.layout.Template(layout=dict(
+    # Số trên trục và khi di chuột theo kiểu Việt Nam: thập phân dấu phẩy, nghìn dấu chấm (1.234.567 · 76,5%)
+    separators=",.",
     font=dict(family="Montserrat, sans-serif", size=13, color=TEXT),
     plot_bgcolor=BG, paper_bgcolor=BG, hovermode="x unified",
     # Không cho kéo/thu phóng: chạm nhầm vào biểu đồ trên điện thoại không làm đổi khung nhìn.
     dragmode=False,
-    colorway=[PRIMARY, ACCENT, SUCCESS, DANGER, "#00B4D8", "#6C757D"],
+    # Màu chuỗi dữ liệu: bảng CAT đã kiểm tra độ tách màu (xem khai báo CAT)
+    colorway=CAT,
     # t=90 chừa chỗ cho tiêu đề; b=120 chừa chỗ cho legend nằm dưới.
     margin=dict(l=70, r=30, t=90, b=120),
     title=dict(x=0, xanchor="left", y=0.97, yanchor="top",
@@ -389,6 +571,23 @@ h1, h2, h3, h4 {{
     transition: box-shadow .15s, transform .15s;
 }}
 
+/* ── Ô số liệu cùng hàng cao bằng nhau (màn hình rộng; điện thoại các ô xếp dòng nên để tự nhiên): cột chỉ chứa
+   ô số liệu (không có biểu đồ / bảng) thì mọi lớp bọc của Streamlit giãn hết chiều cao cột, ô lấp đầy phần còn lại. */
+@media (min-width: 641px) {{
+    [data-testid="stColumn"]:has(.metric-card):not(:has(.stPlotlyChart, [data-testid="stDataFrame"])) :is(
+        [data-testid="stVerticalBlock"], [data-testid="stLayoutWrapper"],
+        [data-testid="stElementContainer"]:has(.metric-card), [data-testid="stMarkdown"],
+        [data-testid="stMarkdown"] > div, [data-testid="stMarkdownContainer"]) {{
+        flex: 1 1 auto; display: flex; flex-direction: column;
+    }}
+    [data-testid="stColumn"]:has(.metric-card):not(:has(.stPlotlyChart, [data-testid="stDataFrame"])) > [data-testid="stVerticalBlock"] {{
+        height: 100%;
+    }}
+    [data-testid="stColumn"]:has(.metric-card):not(:has(.stPlotlyChart, [data-testid="stDataFrame"])) .metric-card {{
+        flex: 1 1 auto; height: auto;
+    }}
+}}
+
 /* ── Metric Card: nền trắng, đổ bóng, bo góc, viền trái xanh ────────── */
 .metric-card {{
     background: {BG};
@@ -418,8 +617,15 @@ h1, h2, h3, h4 {{
 .kpi-chip {{ display: inline-block; font-size: calc(13px * var(--fs)); font-weight: 800; padding: 2px 10px;
             border-radius: 12px; background: #F1F3F5; color: {MUTED}; }}
 .kpi-chip.ok {{ background: #E8F6EC; color: {SUCCESS}; }}
+.metric-card .m-ss {{ font-size: calc(12.5px * var(--fs)); font-weight: 600; color: {TEXT}; line-height: 1.55;
+                     margin-top: 8px; padding-top: 6px; border-top: 1px dashed {LINE}; }}
+.kpi-dich {{ font-size: calc(13px * var(--fs)); font-weight: 700; color: {PRIMARY}; margin-top: 8px; line-height: 1.35; }}
 .kpi-chip.bad {{ background: #FDECEE; color: {DANGER}; }}
-.metric-card .m-spark {{ display: block; width: 100%; height: 30px; margin-top: 8px; overflow: visible; }}
+.metric-card .m-spark {{ display: block; width: 100%; height: 36px; margin-top: 8px; overflow: visible; }}
+.card-group {{
+    font-size: calc(13px * var(--fs)); font-weight: 800; color: {MUTED}; text-transform: uppercase;
+    letter-spacing: 1px; margin: 6px 0 4px; border-bottom: 1px solid {LINE}; padding-bottom: 3px;
+}}
 .metric-card .m-ky {{
     display: inline-block; font-size: calc(13px * var(--fs)); font-weight: 600; color: {PRIMARY};
     background: {PRIMARY_SOFT}; border-radius: 10px; padding: 1px 9px; margin-bottom: 6px;
@@ -428,14 +634,21 @@ h1, h2, h3, h4 {{
     font-size: calc(35.75px * var(--fs)); font-weight: 900; color: {PRIMARY};
     line-height: 1.1; font-variant-numeric: tabular-nums;
 }}
-.metric-card .m-value.accent {{ color: {ACCENT}; }}
+.metric-card .m-value.accent {{ color: {PRIMARY}; }}
+/* số dài (vd. 152.612.466 đ) trong hàng 5 ô: nhỏ lại một chút cho khỏi xuống dòng */
+.metric-card .m-value.dai {{ font-size: calc(28px * var(--fs)); white-space: nowrap; }}
+.metric-card .m-value.ok {{ color: {SUCCESS}; }}
+.metric-card .m-value.bad {{ color: {DANGER}; }}
+.metric-card .m-kpi {{ font-size: calc(14px * var(--fs)); font-weight: 800; margin-top: 4px; }}
+.metric-card .m-kpi.ok {{ color: {SUCCESS}; }}
+.metric-card .m-kpi.bad {{ color: {DANGER}; }}
 .metric-card .m-delta {{ font-size: calc(16px * var(--fs)); font-weight: 700; margin-top: 6px; }}
 .metric-card .m-delta.up {{ color: {SUCCESS}; }}
 .metric-card .m-delta.down {{ color: {DANGER}; }}
 .metric-card .m-delta.flat {{ color: {MUTED}; }}
 .metric-card.ok {{ border-left-color: {SUCCESS}; }}
 .metric-card.bad {{ border-left-color: {DANGER}; }}
-.metric-card.accent {{ border-left-color: {ACCENT}; }}
+.metric-card.accent {{ border-left-color: {PRIMARY}; background: #F5FAFD; }}
 
 /* ── Thanh Tabs: tab đang chọn viền dưới cam, chữ in đậm ───────────── */
 .stTabs [data-baseweb="tab-list"] {{
@@ -499,6 +712,17 @@ table.ghn-table td span.down {{ color: {DANGER}; font-weight: 800; }}
     box-shadow: 0 2px 6px rgba(255,140,0,0.35);
 }}
 .stButton > button:hover {{ background: #E67E00; color: #FFFFFF; }}
+/* Thanh bên: nút phụ, không tranh chú ý với nội dung chính. Làm mới = viền xanh; Đăng xuất = dạng chữ. */
+.st-key-sb_refresh button {{
+    background: #FFFFFF !important; color: {PRIMARY} !important; border: 1.5px solid {PRIMARY} !important;
+    box-shadow: none !important; min-height: 40px !important;
+}}
+.st-key-sb_refresh button:hover {{ background: {PRIMARY_SOFT} !important; }}
+.st-key-sb_logout button {{
+    background: transparent !important; color: {MUTED} !important; border: none !important;
+    box-shadow: none !important; min-height: 34px !important; text-decoration: underline;
+}}
+.st-key-sb_logout button:hover {{ color: {DANGER} !important; background: transparent !important; }}
 .stDownloadButton > button {{
     background: {BG}; color: {PRIMARY}; border: 2px solid {PRIMARY}; border-radius: 6px;
     font-weight: 800; font-size: calc(15.25px * var(--fs)); text-transform: uppercase;
@@ -661,7 +885,9 @@ header[data-testid="stHeader"] button {{ pointer-events: auto; }}
 }}
 @media (max-width: 1100px) {{
     :root {{ --fs: 0.82; }}
-    .stTabs [role="tablist"] {{ flex-wrap: wrap; row-gap: 4px; }}
+    /* thanh tab cuộn ngang thay vì xuống dòng (tab cuối không rơi xuống hàng 2) */
+    .stTabs [role="tablist"] {{ flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }}
+    .stTabs [role="tab"] {{ flex: 0 0 auto; }}
     .stTabs [role="tab"] {{ padding: 0 12px; }}
     [data-testid="stHorizontalBlock"] {{ flex-wrap: wrap; }}
     [data-testid="stColumn"] {{ min-width: min(230px, 100%); }}
@@ -685,6 +911,20 @@ header[data-testid="stHeader"] button {{ pointer-events: auto; }}
     .section-title {{ margin: 20px 0 10px; }}
     table.ghn-table th, table.ghn-table td {{ padding: 8px 6px; }}
     .ghn-hero {{ padding: 14px 16px !important; }}
+    /* Ô số liệu: 2 ô mỗi hàng (không phải 1 ô một hàng, trang dài gấp đôi), bỏ đường xu hướng, số nhỏ hơn */
+    [data-testid="stHorizontalBlock"]:has(.metric-card) {{ flex-wrap: wrap !important; gap: 8px !important; }}
+    [data-testid="stHorizontalBlock"]:has(.metric-card) > [data-testid="stColumn"] {{
+        flex: 1 1 calc(50% - 8px) !important; min-width: calc(50% - 8px) !important;
+        width: calc(50% - 8px) !important;
+    }}
+    .metric-card .m-spark {{ display: none; }}
+    .metric-card .m-value {{ font-size: 22px; }}
+    .metric-card .m-value.dai {{ font-size: 20px; }}
+    .metric-card .m-title {{ font-size: 11px; }}
+    .metric-card .m-ky {{ font-size: 10px; }}
+    /* Tổng quan: khối Cảnh báo lên trước khối ô số — quản lý cần thấy cảnh báo đầu tiên */
+    /* khối có key nằm trong stLayoutWrapper: phải đặt order cho lớp bọc ngoài */
+    [data-testid="stLayoutWrapper"]:has(> .st-key-ov_alerts) {{ order: -1; }}
 }}
 </style>
 """, unsafe_allow_html=True)
@@ -711,6 +951,16 @@ st.html("""<script>
   add('meta', {name: 'theme-color', content: '#0077B6'});
 })();
 </script>""", unsafe_allow_javascript=True)
+
+def _in_app() -> bool:
+    """Đang mở bằng app Android GHN Dashboard (WebView thêm 'GHNDashboardApp' vào User-Agent)."""
+    try:
+        return "GHNDashboardApp" in (st.context.headers.get("User-Agent") or "")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+IN_APP = _in_app()
 
 APP_INSTALL_GUIDE = """
 **iPhone (Safari)**
@@ -856,9 +1106,10 @@ def fmt_money(v: float, full: bool = True) -> str:
     và không làm tròn — vì rút gọn 1.846.505 thành '1,8 tr đ' làm mất số liệu thật."""
     if full:
         return f"{v:,.0f} đ".replace(",", ".")
+    # Rút gọn kiểu Việt Nam: thập phân dấu phẩy, nghìn dấu chấm ("3,4 tr đ", "450.000 đ")
     if abs(v) >= 1_000_000:
-        return f"{v/1_000_000:,.1f} tr đ"
-    return f"{v:,.0f} đ"
+        return f"{v/1_000_000:,.1f}".replace(",", " ").replace(".", ",").replace(" ", ".") + " tr đ"
+    return f"{v:,.0f} đ".replace(",", ".")
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1047,10 +1298,21 @@ def safe_load(key: str) -> pd.DataFrame:
 # Tên bưu cục chuẩn: norm(tên) -> cách viết xuất hiện nhiều nhất trên mọi sheet.
 # Sheet hay gõ lệch ('(QBI) Đông Thuận' thiếu dấu, '( QBI ) Đồng Thuận' thừa dấu cách),
 # nếu không gộp thì bộ lọc hiện hai mục cho cùng một bưu cục.
-_BC_CANON: dict[str, str] = {}
+@st.cache_resource
+def _bc_canon_store() -> dict:
+    """Giữ bảng tên bưu cục chuẩn giữa các lần chạy lại (app.py chạy lại từ đầu mỗi lần bấm)."""
+    return {"map": {}, "ver": None}
+
+
+_BC_CANON: dict[str, str] = _bc_canon_store()["map"]
 
 
 def build_bc_canon() -> None:
+    # chỉ dựng lại khi có sheet được tải bản mới (trước đây đếm lại tên bưu cục của mọi sheet ở MỖI lần bấm)
+    store = _bc_canon_store()
+    ver = tuple(sorted((k, v[0]) for k, v in list(_SHEET_CACHE.items()) if isinstance(v, tuple) and v))
+    if _BC_CANON and store["ver"] == ver:
+        return
     counts: dict[str, Counter] = {}
     for key in SHEET_LINKS:
         try:
@@ -1062,8 +1324,12 @@ def build_bc_canon() -> None:
         for name, n in df["Bưu Cục"].astype(str).str.strip().value_counts().items():
             if name and name.lower() != "nan":
                 counts.setdefault(norm(name), Counter())[name] += n
-    _BC_CANON.clear()
-    _BC_CANON.update({k: c.most_common(1)[0][0] for k, c in counts.items() if k})
+    moi = {k: c.most_common(1)[0][0] for k, c in counts.items() if k}
+    # cập nhật tại chỗ (không xóa trước) để người khác đang xem không gặp bảng rỗng giữa chừng
+    _BC_CANON.update(moi)
+    for k in [k for k in _BC_CANON if k not in moi]:
+        _BC_CANON.pop(k, None)
+    store["ver"] = ver
 
 
 def prefetch_sheets() -> None:
@@ -1280,12 +1546,31 @@ def note(msg: str):
     st.markdown(f"<div class='note-box'>{esc(msg)}</div>", unsafe_allow_html=True)
 
 
+# ── Hai bộ KPI: đặt tên rõ ràng ở mọi ô số / biểu đồ ───────────────────────────────────────────────
+KPI_DINH_NGHIA = {
+    "KPI vận hành": "KPI vận hành: mốc từ sheet KPI (theo tháng và bưu cục), so với số của ngày / kỳ đang xem. "
+                    "Gồm %GTC tổng, %GTC TikTok, ODR, OPR, tỷ lệ trả hàng, GTB, doanh thu.",
+    "KPI công ty": "KPI công ty: mốc công ty chấm theo THÁNG từ sheet KPI công ty, so với lũy kế tháng. "
+                   "Gồm %GTC Sameday (hàng mới ca 1 + ca 2), %FD (trả hàng), Lost Rate (3 nhóm đơn lỗi), "
+                   "số NV thâm niên trên 3 tháng.",
+    "Mục tiêu": "Mục tiêu %GTC của nhân viên: 80% (mốc xếp hạng / thưởng ở tab Năng Suất Nhân viên).",
+}
+_KPI_TEN = ["KPI vận hành"]      # bộ KPI đang vẽ; tab KPI công ty đổi tạm sang "KPI công ty"
+
+
+def kpi_ten() -> str:
+    return _KPI_TEN[0]
+
+
 def metric_card(title: str, value: str, delta: float | None = None, unit: str = "%",
                 higher_is_better: bool = True, has_prev: bool = True,
-                accent: bool = False, sub: str = "", ky: str = "", spark=None) -> str:
+                accent: bool = False, sub: str = "", ky: str = "", spark=None,
+                target: float | None = None, actual: float | None = None, spark_fmt: str = "%d/%m") -> str:
     """Ô số liệu: nền trắng, đổ bóng, bo góc 8px, viền trái màu.
     `ky`: mốc thời gian của con số (vd. 'Ngày 05/11/2026', '01/11 – 05/11/2026'), hiện thành nhãn nhỏ dưới tên.
-    `spark`: chuỗi (ngày, giá trị) của SPARK_DAYS ngày có số liệu gần nhất -> đường xu hướng nhỏ cuối ô."""
+    `spark`: chuỗi (ngày, giá trị) của SPARK_DAYS ngày có số liệu gần nhất -> đường xu hướng nhỏ cuối ô.
+    `target` + `actual`: ô có KPI -> viền trái và màu con số theo ĐẠT/CHƯA ĐẠT KPI (không theo hướng tăng giảm),
+    kèm dòng "KPI ≥ x% · thiếu y%". Dòng ▲▼ vẫn là thay đổi so với kỳ trước. Không có KPI -> viền trung tính."""
     cls, dhtml = "", ""
     if delta is None:
         dhtml = f"<div class='m-delta flat'>{esc(sub)}</div>" if sub else ""
@@ -1295,7 +1580,6 @@ def metric_card(title: str, value: str, delta: float | None = None, unit: str = 
         good = (delta > 0) == higher_is_better
         flat = abs(delta) < 1e-9
         dcls = "flat" if flat else ("up" if good else "down")
-        cls = "" if flat else ("ok" if good else "bad")
         arrow = "" if flat else ("▲" if delta > 0 else "▼")
         if unit == "%":
             txt = f"{arrow} {abs(delta):,.2f}%"
@@ -1304,21 +1588,38 @@ def metric_card(title: str, value: str, delta: float | None = None, unit: str = 
         else:
             txt = f"{arrow} {fmt_int(abs(delta))}"
         dhtml = f"<div class='m-delta {dcls}'>{txt} {esc(sub)}</div>"
+    vcls, kpihtml = ("accent", "") if accent else ("", "")
     if accent:
         cls = "accent"
-    vcls = "accent" if accent else ""
+    if target is not None and actual is not None and pd.notna(actual):
+        dat = actual >= target if higher_is_better else actual <= target
+        cls = vcls = "ok" if dat else "bad"
+        gap = abs(actual - target)
+        if unit == "%":
+            gtxt = f"{gap:,.2f}%"
+            ktxt = f"{kpi_txt(target)}%"
+        elif unit == "đ":
+            gtxt, ktxt = fmt_money(gap), fmt_money(target)
+        else:
+            gtxt, ktxt = fmt_int(gap), fmt_int(target)
+        kpihtml = (f"<div class='m-kpi {'ok' if dat else 'bad'}' title='{esc(KPI_DINH_NGHIA[kpi_ten()])}'>"
+                   f"{kpi_ten()} ⓘ {'≥' if higher_is_better else '≤'} {ktxt} · "
+                   + (f"{'vượt' if higher_is_better else 'thấp hơn'} {gtxt}" if dat else
+                      f"{'thiếu' if higher_is_better else 'vượt'} {gtxt}") + "</div>")
     kyhtml = f"<div class='m-ky'>{esc(ky)}</div>" if ky else ""
     return (f"<div class='metric-card {cls}'><div class='m-title'>{esc(title)}</div>{kyhtml}"
-            f"<div class='m-value {vcls}'>{value}</div>{dhtml}"
-            f"{sparkline_svg(spark, higher_is_better, unit)}</div>")
+            f"<div class='m-value {vcls}{' dai' if len(re.sub(r'<[^>]+>', '', str(value))) >= 12 else ''}'>"
+            f"{value}</div>{kpihtml}{dhtml}"
+            f"{sparkline_svg(spark, higher_is_better, unit, spark_fmt)}</div>")
 
 
 SPARK_DAYS = 7     # đường xu hướng nhỏ trong ô số liệu: 7 ngày có số liệu gần nhất
 
 
-def sparkline_svg(spark, higher_is_better: bool = True, unit: str = "%") -> str:
-    """Đường xu hướng nhỏ (SVG, không cần thư viện vẽ) cho ô số liệu. `spark`: list (ngày, giá trị).
-    Màu theo hướng đi của 7 ngày: tốt lên xanh, xấu đi đỏ, đi ngang xanh dương. Di chuột xem số từng ngày."""
+def sparkline_svg(spark, higher_is_better: bool = True, unit: str = "%", dfmt: str = "%d/%m") -> str:
+    """Đường xu hướng nhỏ (SVG, không cần thư viện vẽ) cho ô số liệu. `spark`: list (mốc thời gian, giá trị).
+    Đường màu trung tính (không tranh màu với trạng thái KPI của ô); chỉ CHẤM CUỐI tô xanh nếu kỳ cuối tốt hơn
+    kỳ đầu, đỏ nếu xấu đi. Di chuột xem số từng kỳ."""
     if spark is None:
         return ""
     pts = [(d, float(v)) for d, v in spark if v is not None and pd.notna(v)]
@@ -1328,16 +1629,48 @@ def sparkline_svg(spark, higher_is_better: bool = True, unit: str = "%") -> str:
     lo, hi = min(ys), max(ys)
     span = (hi - lo) or 1.0
     n = len(pts)
-    xy = " ".join(f"{i * 100 / (n - 1):.2f},{27 - (v - lo) / span * 24:.2f}" for i, (_, v) in enumerate(pts))
+    xy = [(i * 100 / (n - 1), 31 - (v - lo) / span * 26) for i, (_, v) in enumerate(pts)]
+    line = " ".join(f"{x:.2f},{y:.2f}" for x, y in xy)
     di = ys[-1] - ys[0]
-    mau = PRIMARY if abs(di) < 1e-9 else (SUCCESS if (di > 0) == higher_is_better else DANGER)
+    dot = PRIMARY if abs(di) < 1e-9 else (SUCCESS if (di > 0) == higher_is_better else DANGER)
     fmt = (lambda v: f"{v:,.2f}%") if unit == "%" else (fmt_money if unit == "đ" else fmt_int)
-    tip = " · ".join(f"{pd.Timestamp(d):%d/%m}: {fmt(v)}" for d, v in pts)
-    return (f"<svg class='m-spark' viewBox='0 0 100 30' preserveAspectRatio='none' aria-label='{esc(tip)}'>"
+    tip = " · ".join(f"{pd.Timestamp(d):{dfmt}}: {fmt(v)}" for d, v in pts)
+    xe, ye = xy[-1]
+    return (f"<svg class='m-spark' viewBox='0 0 100 34' preserveAspectRatio='none' aria-label='{esc(tip)}'>"
             f"<title>{esc(tip)}</title>"
-            f"<polyline points='0,30 {xy} 100,30' fill='{mau}' fill-opacity='0.08' stroke='none'/>"
-            f"<polyline points='{xy}' fill='none' stroke='{mau}' stroke-width='2' "
-            f"vector-effect='non-scaling-stroke' stroke-linejoin='round' stroke-linecap='round'/></svg>")
+            f"<polyline points='0,34 {line} 100,34' fill='{SPARK_LINE}' fill-opacity='0.08' stroke='none'/>"
+            f"<polyline points='{line}' fill='none' stroke='{SPARK_LINE}' stroke-width='2' "
+            f"vector-effect='non-scaling-stroke' stroke-linejoin='round' stroke-linecap='round'/>"
+            # chấm cuối: đoạn thẳng dài 0 nét tròn -> luôn là chấm tròn dù SVG bị kéo giãn
+            f"<polyline points='{xe:.2f},{ye:.2f} {xe:.2f},{ye:.2f}' fill='none' stroke='{dot}' stroke-width='8' "
+            f"vector-effect='non-scaling-stroke' stroke-linecap='round'/></svg>")
+
+
+SPARK_LINE = "#7FA7C2"     # màu đường xu hướng: xanh xám trung tính
+
+
+def spark_period(frame: pd.DataFrame, end, how: str = "wavg", freq: str = "D"):
+    """Chuỗi xu hướng cho ô Ngày / Tuần / Tháng: D = 7 ngày có số liệu gần nhất, W = 8 tuần, M = 6 tháng
+    (kỳ cuối là kỳ đang dở, tính tới `end`). Tỷ lệ gộp có trọng số, số lượng thì cộng."""
+    if frame is None or frame.empty or "Ngày" not in frame.columns:
+        return None
+    f = frame[frame["Ngày"] <= pd.to_datetime(end)]
+    if f.empty:
+        return None
+    g = daily(f, how).dropna(subset=["Giá Trị"])
+    if freq == "D":
+        g = g.tail(SPARK_DAYS)
+        return list(zip(g["Ngày"], g["Giá Trị"]))
+    so_ky = 8 if freq == "W" else 6
+    k = g["Ngày"].dt.to_period("W-SUN" if freq == "W" else "M")
+    if how == "sum":
+        v = g.groupby(k)["Giá Trị"].sum()
+    else:
+        p = (g["Giá Trị"] * g["Trọng Số"]).groupby(k).sum()
+        w = g["Trọng Số"].groupby(k).sum()
+        v = (p / w.where(w > 0)).dropna()
+    v = v.tail(so_ky)
+    return [(per.start_time, val) for per, val in v.items()]
 
 
 def spark_of(frame: pd.DataFrame, end, how: str = "wavg"):
@@ -1357,7 +1690,7 @@ def spark_by_day(s: pd.Series):
     return list(zip(s.index, s.values))
 
 
-_BC_KEY_OF_PAGE = {"van_hanh": "bc_vh", "kinh_doanh": "bc_kd"}
+_BC_KEY_OF_PAGE = {"van_hanh": "bc_vh", "kinh_doanh": "bc_kd", "van_hanh_event": "bc_ev"}
 
 
 def _goto(page: str, tab: str | None, bc: str | None) -> None:
@@ -1417,14 +1750,17 @@ def bc_keo_xuong(frame: pd.DataFrame, day, hib: bool, target_of) -> list[dict]:
 
 
 def period_cards(df: pd.DataFrame, ref, unit="%", higher_is_better=True,
-                 how="wavg", label=""):
+                 how="wavg", label="", target: float | None = None):
     """3 ô: Ngày vs N-1, Tuần vs W-1, Tháng vs M-1, tính theo ngày `ref` (ngày cuối của bộ lọc)."""
     p = get_period_data(df, ref, how)
     fmt = (lambda v: f"{v:,.2f}%") if unit == "%" else (
         fmt_money if unit == "đ" else fmt_int)
     don_vi = {"%": "", "đ": " (VNĐ)"}.get(unit, f" ({unit})" if unit else "")
     specs = [("ngày", "n"), ("tuần", "w"), ("tháng", "m")]
-    spark = spark_of(df, ref, how)      # xu hướng 7 ngày có số liệu gần nhất tính tới ngày cuối của bộ lọc
+    # Ô Ngày: 7 ngày gần nhất; ô Tuần: 8 tuần; ô Tháng: 6 tháng (mỗi ô xu hướng đúng loại kỳ của nó)
+    sparks = {"n": spark_period(df, ref, how, "D"), "w": spark_period(df, ref, how, "W"),
+              "m": spark_period(df, ref, how, "M")}
+    sfmt = {"n": "%d/%m", "w": "tuần %d/%m", "m": "%m/%Y"}
     cols = st.columns(len(specs))
     for col, (t, k) in zip(cols, specs):
         v, d, hp, has = p[k], p[k] - p[k + "1"], p[f"has_{k}1"], p[f"has_{k}"]
@@ -1432,9 +1768,84 @@ def period_cards(df: pd.DataFrame, ref, unit="%", higher_is_better=True,
             st.markdown(metric_card(f"{label}{don_vi} · {t}".strip(" ·"), fmt(v) if has else NO_DATA,
                                     d if has else None, unit, higher_is_better, hp and has,
                                     sub="" if has else "chưa có số liệu kỳ này", ky=period_ky(ref, k),
-                                    spark=spark),
+                                    spark=sparks[k], spark_fmt=sfmt[k], target=target or None,
+                                    actual=v if has else None),
                         unsafe_allow_html=True)
     return p
+
+
+def nguyen_nhan_gtc(bc: str, ngay) -> str:
+    """Khi %GTC tổng ngày `ngay` GIẢM so với ngày có số liệu liền trước: HTML liệt kê nguyên nhân —
+    sản lượng so với TB 7 ngày trước, ca / loại hàng và 3 nhân viên kéo %GTC xuống nhiều nhất.
+    Mức đóng góp (điểm %) = (%GTC hôm nay − mốc so sánh) × tỷ trọng đơn của ca / nhân viên đó trong ngày:
+    ca so với chính ca đó ngày trước; nhân viên so với %GTC TB 7 ngày trước của chính người đó.
+    Không giảm hoặc thiếu số liệu thì trả ""."""
+    ngay = pd.Timestamp(ngay).normalize()
+    g = scope(M_GTC, bc)
+    if g is None or g.empty:
+        return ""
+    ngays = sorted(g.loc[g["Ngày"] <= ngay, "Ngày"].unique())
+    if len(ngays) < 2 or pd.Timestamp(ngays[-1]) != ngay:
+        return ""
+    truoc = pd.Timestamp(ngays[-2])
+    d0, d1 = g[g["Ngày"] == ngay], g[g["Ngày"] == truoc]
+    r0, r1 = wavg(d0["Giá Trị"], d0["Trọng Số"]), wavg(d1["Giá Trị"], d1["Trọng Số"])
+    if not (r0 < r1):
+        return ""
+    dong = []
+    # 1. sản lượng so với TB 7 ngày có số liệu trước đó
+    tr7 = [pd.Timestamp(x) for x in ngays[-8:-1]]
+    vol0 = float(d0["Trọng Số"].sum())
+    vol7 = float(g[g["Ngày"].isin(tr7)].groupby("Ngày")["Trọng Số"].sum().mean()) if tr7 else 0.0
+    if vol7:
+        dong.append(f"Sản lượng <b>{fmt_int(vol0)}</b> đơn, <b>{(vol0 / vol7 - 1) * 100:+.0f}%</b> so với TB 7 ngày "
+                    f"trước ({fmt_int(vol7)} đơn/ngày)")
+    # 2. ca / loại hàng (sheet Sản lượng theo ca)
+    ca = scope(M_CA, bc)
+    if ca is not None and not ca.empty and "Chiều" in ca.columns:
+        def theo_ca(n):
+            x = ca[ca["Ngày"] == n].dropna(subset=["Giá Trị"])
+            x = x.assign(_p=x["Giá Trị"] * x["Trọng Số"]).groupby("Chiều").agg(p=("_p", "sum"), w=("Trọng Số", "sum"))
+            x = x[x["w"] > 0]
+            x["r"] = x["p"] / x["w"]
+            return x
+        c0, c1 = theo_ca(ngay), theo_ca(truoc)
+        if not c0.empty and not c1.empty:
+            c = c0.join(c1["r"].rename("r1"), how="inner")
+            c["dg"] = (c["r"] - c["r1"]) * c["w"] / c0["w"].sum()
+            c = c[c["dg"] < 0].sort_values("dg")
+            if not c.empty:
+                dong.append("Ca kéo xuống: " + "; ".join(
+                    f"<b>{esc(str(k))}</b> {r['r1']:.1f}% → {r['r']:.1f}% (<b>{r['dg']:+.2f}</b> điểm)"
+                    for k, r in c.head(3).iterrows()))
+    # 3. nhân viên (sheet Năng suất nhân viên): so với %GTC TB 7 ngày trước của chính người đó
+    hr = hr_daily(DF_NSGTC)
+    if not hr.empty:
+        if bc != "Tất cả":
+            hr = hr[hr["Bưu cục"].map(norm) == norm(bc)]
+        h0 = hr[(hr["Ngày"] == ngay) & (hr["Gán"] > 0)]
+        h7 = hr[(hr["Ngày"] < ngay) & (hr["Ngày"] >= ngay - pd.Timedelta(days=7)) & (hr["Gán"] > 0)]
+        if not h0.empty and not h7.empty:
+            base = h7.groupby("MaNV")[["Gán", "GTC"]].sum()
+            base = (base["GTC"] / base["Gán"] * 100).rename("r7")
+            x = h0.set_index("MaNV").join(base, how="inner")
+            x["r"] = x["GTC"] / x["Gán"] * 100
+            x["dg"] = (x["r"] - x["r7"]) * x["Gán"] / h0["Gán"].sum()
+            x = x[x["dg"] < 0].sort_values("dg")
+            if not x.empty:
+                dong.append("Nhân viên kéo xuống: " + "; ".join(
+                    f"<b>{esc(str(r['Nhân viên']).split(' · ')[-1])}</b>"
+                    + (f" ({esc(str(r['Bưu cục']).replace('(QBI) ', ''))})" if bc == "Tất cả" else "")
+                    + f" {r['r7']:.1f}% → {r['r']:.1f}% · {fmt_int(r['Gán'])} đơn gán (<b>{r['dg']:+.2f}</b> điểm)"
+                    for _, r in x.head(3).iterrows()))
+    if not dong:
+        return ""
+    return (f"<div class='ghn-alert'><span class='a-tag tag-warn'>VÌ SAO GIẢM</span>"
+            f"%GTC ngày {ngay:%d/%m} <b>{r0:.2f}%</b>, giảm <b>{r1 - r0:.2f}</b> điểm so với {truoc:%d/%m} "
+            f"({r1:.2f}%)." + "".join(f"<br>• {x}" for x in dong)
+            + "<br><span style='font-size:12px;color:#6C757D'>Điểm đóng góp = (%GTC hôm nay − mốc so sánh) × tỷ "
+              "trọng đơn trong ngày; ca so với chính ca đó ngày trước, nhân viên so với %GTC TB 7 ngày trước của "
+              "chính người đó (sheet Năng suất nhân viên).</span></div>")
 
 
 def html_table(headers: list[str], rows: list[list[str]], caption: str = "") -> str:
@@ -1474,7 +1885,8 @@ def synced_range_picker(label: str, default_a, default_b, key: str, sync_token=N
         st.session_state[token_key] = sync_token
         st.session_state[key] = (da.date(), db.date())
 
-    picked = st.date_input(label, min_value=DATA_MIN.date(), max_value=REF_DATE.date(), key=key)
+    picked = st.date_input(label, min_value=DATA_MIN.date(), max_value=REF_DATE.date(), key=key,
+                           format="DD/MM/YYYY")
     if isinstance(picked, (list, tuple)) and len(picked) >= 2:
         return pd.to_datetime(picked[0]), pd.to_datetime(picked[1])
     if isinstance(picked, (list, tuple)) and len(picked) == 1:
@@ -1482,14 +1894,17 @@ def synced_range_picker(label: str, default_a, default_b, key: str, sync_token=N
     return da, db
 
 
-def date_range_picker(label: str, default_a, default_b, key: str):
+def date_range_picker(label: str, default_a, default_b, key: str, max_d=None):
     """Ô chọn khoảng ngày. default_a / default_b là giá trị điền sẵn khi mở trang.
-    Giá trị luôn được kẹp trong khoảng ngày thực có của dữ liệu."""
-    da, db = clamp(default_a), clamp(default_b)
+    Giá trị luôn được kẹp trong khoảng ngày thực có của dữ liệu. `max_d` cho trang có sheet
+    riêng chạy tới ngày muộn hơn REF_DATE (vd. Truy thu ghi ngày kết luận sau ngày số liệu)."""
+    hi = max(REF_DATE, pd.to_datetime(max_d)) if max_d is not None else REF_DATE
+    da = min(max(pd.to_datetime(default_a), DATA_MIN), hi)
+    db = min(max(pd.to_datetime(default_b), DATA_MIN), hi)
     if da > db:
         da = db
-    picked = st.date_input(label, [da.date(), db.date()],
-                           min_value=DATA_MIN.date(), max_value=REF_DATE.date(), key=key)
+    picked = st.date_input(label, [da.date(), db.date()], format="DD/MM/YYYY",
+                           min_value=DATA_MIN.date(), max_value=hi.date(), key=key)
     if isinstance(picked, (list, tuple)) and len(picked) >= 2:
         return pd.to_datetime(picked[0]), pd.to_datetime(picked[1])
     if isinstance(picked, (list, tuple)) and len(picked) == 1:
@@ -1536,6 +1951,77 @@ def point_labels(values, fmt, max_labels: int = 16, offset: int = 0) -> list[str
     return [fmt(v) if v is not None and pd.notna(v) else "" for v in values]
 
 
+def key_labels(values, fmt, target: float | None = None, hib: bool = True) -> list[str]:
+    """Nhãn cho biểu đồ đường: ghi số ở TỪNG ngày (theo yêu cầu hiển thị đầy đủ số liệu các ngày).
+    `target`, `hib` giữ cho tương thích chỗ gọi cũ."""
+    return [fmt(v) if v is not None and pd.notna(v) else "" for v in values]
+
+
+def zoom_range(values, pct: bool = True, pad_min: float = 2.0) -> list[float] | None:
+    """Khung trục tung cho biểu đồ ĐƯỜNG theo dữ liệu (kèm KPI): min − lề, max + lề.
+    Đường không bắt buộc bắt đầu từ 0 như cột; trục từ 0 làm các chỉ số sát 100% (ODR, GTC) thành đường phẳng."""
+    v = pd.to_numeric(pd.Series(list(values)), errors="coerce").dropna()
+    if v.empty:
+        return None
+    lo, hi = float(v.min()), float(v.max())
+    pad = max((hi - lo) * 0.18, pad_min if pct else (abs(hi) * 0.05 or 1.0))
+    lo, hi = lo - pad, hi + pad * 1.4      # lề trên rộng hơn cho nhãn số
+    if pct:
+        lo, hi = max(lo, 0.0), min(hi, 105.0)
+    else:
+        lo = max(lo, 0.0) if float(v.min()) >= 0 else lo
+    return [lo, hi]
+
+
+KPI_LINE = dict(color="#495057", width=1.5, dash="dash")    # đường KPI: nét đứt xám đậm (đỏ dành cho "không đạt")
+COL_VOL = "#9EC5E0"      # cột sản lượng: xanh nhạt
+COL_GAN = CAT[3]         # % gán: tím
+COL_LTC = CAT[2]         # đơn LTC: xanh ngọc
+
+
+def two_row_fig(x, bars: list, lines: list, title: str, target: float | None = None, hib: bool = True,
+                line_pct: bool = True, line_title: str = "Tỷ lệ (%)", bar_title: str = "Số đơn",
+                barmode: str = "group", line_fmt=None, height: int = 500):
+    """Thay biểu đồ hai trục: hàng trên là ĐƯỜNG (tỷ lệ / tiền) với trục được phóng theo dữ liệu và đường KPI,
+    hàng dưới là CỘT (số đơn) trục từ 0; hai hàng dùng chung trục ngày.
+    bars: [(tên, y, màu)], lines: [(tên, y, màu, ký hiệu)]."""
+    fmt = line_fmt or (pct_label if line_pct else money_label)
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.55, 0.45], vertical_spacing=0.07)
+    nhieu = len(list(x)) > 10
+    for name, y, color in bars:
+        fig.add_trace(go.Bar(x=x, y=y, name=name, marker_color=color, marker_line_width=0,
+                             text=point_labels(y, num_label), textposition="outside", cliponaxis=False,
+                             textangle=-90 if nhieu else 0, textfont=dict(color=MUTED, **LABEL_FONT),
+                             hovertemplate="%{x|%d/%m}<br>" + name + " %{y:,.0f}<extra></extra>"), row=2, col=1)
+    tat_ca = []
+    for name, y, color, sym in lines:
+        yy = list(y)
+        tat_ca += yy
+        fig.add_trace(go.Scatter(x=x, y=yy, name=name, mode="lines+markers+text", line=dict(color=color, width=3),
+                                 marker=dict(size=7, symbol=sym, line=dict(width=1.5, color="#FFF")),
+                                 text=key_labels(yy, fmt, target, hib), textposition="top center",
+                                 textfont=dict(color=color, **LABEL_FONT), cliponaxis=False,
+                                 hovertemplate="%{x|%d/%m}<br>" + name + " %{y:,.2f}<extra></extra>"), row=1, col=1)
+    xs = list(x)
+    if target and xs:
+        tat_ca.append(target)
+        fig.add_trace(go.Scatter(x=[xs[0], xs[-1]], y=[target, target], mode="lines",
+                                 name=f"{kpi_ten()} {kpi_txt(target)}{'%' if line_pct else ''}", hoverinfo="skip",
+                                 line=KPI_LINE),
+                      row=1, col=1)
+    rng = zoom_range(tat_ca, line_pct)
+    fig.update_yaxes(title_text=line_title, row=1, col=1, ticksuffix="%" if line_pct else "",
+                     **({"range": rng} if rng else {}))
+    if not line_pct and rng:
+        tv = list(np.linspace(rng[0], rng[1], 4))[1:]      # 3 vạch, ghi kiểu "450 nghìn" / "12,2 tr"
+        fig.update_yaxes(tickvals=tv, ticktext=[money_label(v) for v in tv], row=1, col=1)
+    bmax = max([float(np.nan_to_num(pd.to_numeric(pd.Series(list(y)), errors="coerce").max()))
+                for _, y, _ in bars] + [1.0])
+    fig.update_yaxes(title_text=bar_title, row=2, col=1, range=[0, bmax * 1.3])
+    fig.update_layout(title=title, height=height, barmode=barmode, bargap=0.25)
+    return fig
+
+
 def label_layout(series_values: list, gap: float = 12.0) -> list[tuple[str, int]]:
     """Vị trí nhãn cho biểu đồ nhiều đường: đường nằm sát ngay dưới một đường khác thì ghi nhãn
     phía dưới và so le điểm ghi nhãn, tránh hai hàng nhãn chồng lên nhau. Trả (textposition, offset)."""
@@ -1547,12 +2033,10 @@ def label_layout(series_values: list, gap: float = 12.0) -> list[tuple[str, int]
     return out
 
 
-def band_axes(fig, bar_max: float, roomy: bool = False) -> None:
-    """Biểu đồ cột + đường % (hai trục): dồn cột xuống ~60% chiều cao dưới, đường % lên dải trên,
-    để nhãn số của cột và nhãn % của đường không đè lên nhau. `roomy`: dải % rộng hơn khi có 2 đường %."""
-    fig.update_yaxes(range=[0, max(float(bar_max), 1.0) * (1.9 if roomy else 1.6)], secondary_y=False)
-    fig.update_yaxes(range=[-105, 108] if roomy else [-140, 108], tickvals=[0, 50, 100],
-                     ticktext=["0%", "50%", "100%"], secondary_y=True)
+def kpi_txt(v) -> str:
+    """Mốc KPI gọn: tối đa 2 số lẻ (74.5697 → 74.57), mốc rất nhỏ giữ 3 chữ số có nghĩa (0.051527 → 0.0515)."""
+    v = float(v)
+    return f"{v:.3g}" if 0 < abs(v) < 1 else f"{round(v, 2):g}"
 
 
 def pct_label(v) -> str:
@@ -1568,28 +2052,29 @@ def money_label(v) -> str:
 
 
 def line_chart(df: pd.DataFrame, title: str, color: str, unit="%", target: float | None = None,
-               y_title: str | None = None):
+               y_title: str | None = None, hib: bool = True):
     if df is None or df.empty:
         note(f"Chưa có dữ liệu: {title}")
         return
     g = daily(df) if unit == "%" else daily(df, "sum")
-    plot_chart(_line_fig(g, title, color, unit, target, y_title), width="stretch")
+    plot_chart(_line_fig(g, title, color, unit, target, y_title, hib), width="stretch")
     if len(g) < 2:
         st.caption("Mới có 1 ngày dữ liệu nên chưa vẽ được đường diễn biến.")
 
 
 @fig_cache
-def _line_fig(g: pd.DataFrame, title: str, color: str, unit: str, target, y_title):
+def _line_fig(g: pd.DataFrame, title: str, color: str, unit: str, target, y_title, hib=True):
     fig = px.line(g, x="Ngày", y="Giá Trị", markers=True, title=title)
     fig.update_traces(line=dict(color=color, width=3),
                       marker=dict(size=7, color=color, line=dict(width=2, color="#FFF")),
                       mode="lines+markers+text",
-                      text=point_labels(g["Giá Trị"], pct_label if unit == "%" else num_label),
+                      text=key_labels(g["Giá Trị"], pct_label if unit == "%" else num_label, target, hib),
                       textposition="top center", textfont=dict(color=color, **LABEL_FONT),
                       cliponaxis=False)
     if target:
-        fig.add_hline(y=target, line_dash="dot", line_color=ACCENT, line_width=2,
-                      annotation_text="KPI", annotation_position="top left")
+        fig.add_hline(y=target, line_dash="dash", line_color=KPI_LINE["color"], line_width=1.5,
+                      annotation_text=f"{kpi_ten()} {kpi_txt(target)}{'%' if unit == '%' else ''}",
+                      annotation_position="top right", annotation_font=dict(size=11, color=KPI_LINE["color"]))
     fig.update_yaxes(ticksuffix="%" if unit == "%" else "",
                      title_text=y_title or ("Tỷ lệ (%)" if unit == "%" else "Giá trị"))
     fig.update_xaxes(tickformat="%d/%m", title_text=None)
@@ -1610,39 +2095,22 @@ def combo_chart(df: pd.DataFrame, title: str, bar_name="Sản lượng", line_na
 
 @fig_cache
 def _combo_fig(g: pd.DataFrame, title, bar_name, line_name, target, gan, max_labels):
-    fig = make_subplots(specs=[[{"secondary_y": True}]])
-    fig.add_trace(go.Bar(x=g["Ngày"], y=g["Trọng Số"], name=bar_name,
-                         marker_color=PRIMARY, marker_line_width=0,
-                         hoverinfo="x+y+name", text=point_labels(g["Trọng Số"], num_label), textposition="inside",
-                         insidetextanchor="end", textangle=-90 if len(g) > 10 else 0,
-                         textfont=dict(color="#FFFFFF", **LABEL_FONT)), secondary_y=False)
-    lines = [(g, line_name, ACCENT, "circle")]
-    if gan is not None:
-        lines.append((gan, "% Gán đơn", "#00B4D8", "diamond"))
-    # gap=40: đường %GTC nằm dưới đường % gán thì ghi nhãn phía dưới, tránh đè lên đường mốc KPI.
-    pos = label_layout([d["Giá Trị"] for d, *_ in lines], gap=40)
-    for (d, name, color, sym), (tpos, off) in zip(lines, pos):
-        fig.add_trace(go.Scatter(x=d["Ngày"], y=d["Giá Trị"], name=name, mode="lines+markers+text",
-                                 line=dict(color=color, width=3),
-                                 marker=dict(size=8, symbol=sym, line=dict(width=2, color="#FFF")),
-                                 hoverinfo="x+y+name", text=point_labels(d["Giá Trị"], pct_label, max_labels, off),
-                                 textposition=tpos, textfont=dict(color=color, **LABEL_FONT), cliponaxis=False),
-                      secondary_y=True)
-    if target:
-        # Mốc vẽ thành đường có tên trong chú thích (add_hline kèm chữ bị lệch chỗ khi có hai trục).
-        fig.add_trace(go.Scatter(x=[g["Ngày"].iloc[0], g["Ngày"].iloc[-1]], y=[target, target], mode="lines",
-                                 name=f"KPI {target:g}%", hoverinfo="skip",
-                                 line=dict(color=DANGER, width=2, dash="dot")), secondary_y=True)
-    fig.update_layout(title=title, height=490)
-    fig.update_yaxes(title_text=bar_name, secondary_y=False)
-    fig.update_yaxes(title_text="Tỷ lệ (%)", secondary_y=True, ticksuffix="%", showgrid=False)
-    band_axes(fig, g["Trọng Số"].max(), roomy=len(lines) > 1)
-    fig.update_xaxes(tickformat="%d/%m")
-    return fig
+    """Sản lượng (cột, hàng dưới) + %GTC và % gán (đường, hàng trên, trục phóng theo dữ liệu, có đường KPI)."""
+    d = g[["Ngày", "Giá Trị", "Trọng Số"]].rename(columns={"Giá Trị": "r"})
+    if gan is not None and not gan.empty:
+        d = d.merge(gan[["Ngày", "Giá Trị"]].rename(columns={"Giá Trị": "gan"}), on="Ngày", how="left")
+    d = d.sort_values("Ngày")
+    lines = [(line_name, d["r"], PRIMARY, "circle")]
+    if "gan" in d:
+        lines.append(("% Gán đơn", d["gan"], COL_GAN, "diamond"))
+    return two_row_fig(d["Ngày"], [(bar_name, d["Trọng Số"], COL_VOL)], lines, title, target, True)
 
 
-def bc_bar_chart(df: pd.DataFrame, target: float | None, higher_is_better=True, title="", ky: str = ""):
-    """So sánh chỉ số giữa các bưu cục — thanh ngang, tô xanh/đỏ theo KPI."""
+def bc_bar_chart(df: pd.DataFrame, kpi_of=None, higher_is_better=True, title="", ky: str = "", key: str = ""):
+    """So sánh chỉ số giữa các bưu cục — thanh ngang, mỗi bưu cục so với KPI RIÊNG của nó.
+    `kpi_of(bưu_cục)` trả KPI của bưu cục đó (None nếu không có KPI).
+    Có KPI thì cho chọn xem "Chênh so với KPI (điểm)" (mặc định: cột phân kỳ quanh 0, bưu cục tệ nhất trên cùng)
+    hoặc "Giá trị" (thanh giá trị + vạch KPI riêng). `key`: khóa riêng của nút chọn ở mỗi biểu đồ."""
     if df is None or df.empty:
         note("Chưa có dữ liệu để so sánh giữa các bưu cục.")
         return
@@ -1656,48 +2124,147 @@ def bc_bar_chart(df: pd.DataFrame, target: float | None, higher_is_better=True, 
     if g.empty:
         note("Không đủ dữ liệu để so sánh.")
         return
-    g["r"] = g["_p"] / g["w"]
-    g = g.sort_values("r")
-    plot_chart(_bc_bar_fig(g[["Bưu Cục", "r", "w"]].reset_index(drop=True), target, higher_is_better, title),
-               ky=ky, width="stretch")
+    g["v"] = g["_p"] / g["w"]
+    g["kpi"] = [kpi_of(b) if kpi_of else None for b in g["Bưu Cục"]]
+    g["kpi"] = pd.to_numeric(g["kpi"], errors="coerce")
+    g = g[["Bưu Cục", "v", "kpi"]].reset_index(drop=True)
+    if key and g["kpi"].notna().any():
+        che_do = st.radio("Xem theo", ["Chênh so với KPI (điểm)", "Giá trị"], horizontal=True,
+                          key=f"cmp_{key}", label_visibility="collapsed")
+        if che_do.startswith("Chênh"):
+            bc_gap_bar(g, title, higher_is_better, ky)
+            return
+    bc_kpi_bar(g, title, higher_is_better, ky)
 
 
-@fig_cache
-def _bc_bar_fig(g: pd.DataFrame, target, higher_is_better, title):
-    if target:
-        colors = [SUCCESS if (v >= target) == higher_is_better else DANGER for v in g["r"]]
-    else:
-        colors = [PRIMARY] * len(g)
-    fig = go.Figure(go.Bar(x=g["r"], y=g["Bưu Cục"], orientation="h",
-                           marker=dict(color=colors),
-                           text=[f"{v:,.2f}%" for v in g["r"]], textposition="outside",
-                           textfont=dict(size=12), cliponaxis=False,
-                           customdata=g["w"],
-                           hovertemplate="%{y}<br>%{x:.2f}%<br>Sản lượng %{customdata:,.0f} đơn<extra></extra>"))
-    if target:
-        fig.add_vline(x=target, line_dash="dot", line_color=ACCENT, line_width=2)
-    # Nới trục ngang thêm 22% so với giá trị lớn nhất để nhãn số đặt ngoài đầu cột
-    # không bị cắt. Cỡ chữ đã phóng 1.5 lần nên nhãn chiếm nhiều chỗ hơn trước.
-    x_max = float(max(g["r"].max(), target or 0))
-    fig.update_xaxes(range=[0, x_max * 1.22], ticksuffix="%", automargin=True)
-    fig.update_yaxes(automargin=True, tickfont=dict(size=12))
-    fig.update_layout(title=title,
-                      height=max(300, 110 * len(g) + 130),
-                      margin=dict(l=20, r=120, t=90, b=60),
-                      showlegend=False, bargap=0.45)
-    return fig
+def bc_gap_bar(g: pd.DataFrame, title: str, hib: bool, ky: str) -> None:
+    """Khoảng cách tới KPI RIÊNG của từng bưu cục (điểm %): dương = tốt hơn KPI (xanh), âm = kém hơn (đỏ).
+    Chỉ số càng thấp càng tốt (trả hàng) thì lấy KPI − thực tế để dấu luôn mang nghĩa tốt/xấu như nhau.
+    Bưu cục tệ nhất nằm trên cùng. `g`: Bưu Cục | v | kpi."""
+    g = g.dropna(subset=["v", "kpi"]).copy()
+    if g.empty:
+        note(f"Chưa có số liệu: {title}")
+        return
+    g["gap"] = (g["v"] - g["kpi"]) if hib else (g["kpi"] - g["v"])
+    g = g.sort_values("gap", ascending=False)        # Plotly vẽ dòng cuối lên trên: tệ nhất ở trên cùng
+    mau = [SUCCESS if x >= 0 else DANGER for x in g["gap"]]
+    m = float(g["gap"].abs().max()) or 1.0
+    fig = go.Figure(go.Bar(
+        x=g["gap"], y=g["Bưu Cục"], orientation="h", marker_color=mau,
+        text=[f"<b>{x:+.2f}</b>" for x in g["gap"]], textposition="outside", cliponaxis=False,
+        textfont=dict(size=12, color=mau),
+        customdata=np.stack([g["v"], g["kpi"]], axis=-1),
+        hovertemplate="%{y}<br>Thực tế %{customdata[0]:,.2f}% · " + kpi_ten()
+                      + " %{customdata[1]:,.2f}%<br>Chênh %{x:+.2f} điểm<extra></extra>"))
+    # cột chữ bên phải: thực tế · KPI riêng (không đè lên cột hay tên bưu cục)
+    fig.add_trace(go.Scatter(x=[m * 1.95] * len(g), y=g["Bưu Cục"], mode="text", hoverinfo="skip",
+                             text=[f"{v:,.2f}% · KPI {kpi_txt(k)}%" for v, k in zip(g["v"], g["kpi"])],
+                             textposition="middle right", cliponaxis=False, textfont=dict(size=12, color=TEXT)))
+    fig.add_vline(x=0, line_color=TEXT, line_width=1.5)
+    fig.update_xaxes(range=[-m * 1.6, m * 4.1], zeroline=False, showgrid=True,
+                     tickvals=[-m, 0, m], ticktext=[f"−{m:.1f}", "0", f"+{m:.1f}"],
+                     title_text="Điểm % so với KPI riêng (" + ("dương: vượt KPI" if hib else "dương: thấp hơn KPI, tốt")
+                                + ")")
+    fig.update_layout(title=f"{title} · chênh so với {kpi_ten()} riêng", showlegend=False,
+                      height=max(240, 70 * len(g) + 170), margin=dict(l=20, r=20, t=90, b=60), bargap=0.45)
+    plot_chart(fig, ky=ky, width="stretch")
 
 
-def kpi_progress(name: str, value: float | None, target: float, hib: bool = True) -> bool | None:
+def bc_kpi_bar(g: pd.DataFrame, title: str, hib: bool, ky: str, fmt=lambda v: f"{v:,.2f}%",
+               x_suffix: str = "%", tong_col: str | None = None, don_vi: str = "") -> None:
+    """Thanh ngang theo bưu cục, mỗi bưu cục một KPI riêng: tô xanh nếu đạt, đỏ nếu chưa; vạch KPI riêng
+    từng bưu cục và nhãn 'KPI x'. `g`: Bưu Cục | v | kpi.
+    `tong_col`: cột tổng (vd. tổng số NV) vẽ thành thanh xám phía sau, nhãn ghi 'v/tổng đơn_vị'."""
+    g = g.dropna(subset=["v"]).copy()
+    if g.empty:
+        note(f"Chưa có số liệu: {title}")
+        return
+    # Sắp theo khoảng cách tới KPI: bưu cục kém nhất nằm TRÊN CÙNG (Plotly vẽ hàng cuối danh sách ở trên).
+    g["_gap"] = [((v - k) if hib else (k - v)) if pd.notna(k) else 0.0 for v, k in zip(g["v"], g["kpi"])]
+    g = g.sort_values("_gap", ascending=False)
+    ok = [(v >= k) == hib if pd.notna(k) else None for v, k in zip(g["v"], g["kpi"])]
+    mau = [PRIMARY if o is None else (SUCCESS if o else DANGER) for o in ok]
+    fig = go.Figure()
+    if tong_col:
+        fig.add_trace(go.Bar(x=g[tong_col], y=g["Bưu Cục"], orientation="h", marker_color="#E9ECEF",
+                             name="Tổng", hovertemplate="%{y}<br>Tổng %{x:,.0f} " + don_vi + "<extra></extra>"))
+    fig.add_trace(go.Bar(x=g["v"], y=g["Bưu Cục"], orientation="h", name="Thực tế", marker_color=mau,
+                         hovertemplate="%{y}<br>Thực tế %{x:,.3f}<extra></extra>"))
+    if tong_col:
+        fig.update_layout(barmode="overlay")
+    co_kpi = g[g["kpi"].notna()]
+    if not co_kpi.empty:
+        # Vạch KPI riêng từng bưu cục, KHÔNG ghi chữ trên vạch (chữ đè lên cột); KPI ghi ở nhãn bên phải.
+        fig.add_trace(go.Scatter(x=co_kpi["kpi"], y=co_kpi["Bưu Cục"], mode="markers", name=kpi_ten(),
+                                 marker=dict(symbol="line-ns", size=30, line=dict(width=3, color=KPI_LINE["color"])),
+                                 hovertemplate="%{y}<br>" + kpi_ten() + " %{x}<extra></extra>"))
+    x_max = float(max(g["v"].max(), co_kpi["kpi"].max() if not co_kpi.empty else 0,
+                      g[tong_col].max() if tong_col else 0)) or 1.0
+    # Nhãn gom ở cột bên phải biểu đồ: "thực tế / KPI", không bị vạch KPI cắt ngang.
+    nhan = []
+    for _, r in g.iterrows():
+        v_txt = f"{fmt(r['v'])}/{fmt(r[tong_col])} {don_vi}".strip() if tong_col else fmt(r["v"])
+        nhan.append(f"<b>{v_txt}</b>" + (f"  ·  {kpi_ten()} {kpi_txt(r['kpi'])}{x_suffix}" if pd.notna(r["kpi"]) else ""))
+    fig.add_trace(go.Scatter(x=[x_max * 1.04] * len(g), y=g["Bưu Cục"], mode="text", text=nhan,
+                             textposition="middle right", hoverinfo="skip", cliponaxis=False,
+                             textfont=dict(size=12, color=[m if m != PRIMARY else TEXT for m in mau])))
+    fig.update_xaxes(range=[0, x_max * 1.75], ticksuffix=x_suffix, showgrid=False)
+    if not x_suffix:     # số người: vạch trục là số nguyên
+        fig.update_xaxes(tickformat=",d", dtick=max(1, round(x_max / 5)))
+    fig.update_layout(title=title, showlegend=False, height=max(240, 70 * len(g) + 170),
+                      margin=dict(l=20, r=20, t=90, b=50), bargap=0.45)
+    plot_chart(fig, ky=ky, width="stretch")
+
+
+def ve_dich(frame: pd.DataFrame, b, target: float | None, hib: bool = True, a=None) -> str:
+    """Câu "về đích tháng" cho chỉ số tỷ lệ chấm theo tháng: lũy kế từ đầu tháng tới `b`, KPI tháng, và mức cần
+    đạt MỖI NGÀY trong các ngày còn lại để lũy kế cả tháng chạm KPI.
+    Sản lượng các ngày còn lại ước theo sản lượng TB/ngày đã có trong tháng:
+        r = (KPI × (W + W_còn) − lũy_kế × W) ÷ W_còn
+    `a`: ngày đầu khoảng đang xem; khác ngày 1 của tháng thì ghi thêm lũy kế tháng (số trên ô khác lũy kế).
+    Hết tháng, không có số hoặc không có KPI thì trả ""."""
+    if frame is None or frame.empty or not target:
+        return ""
+    b = pd.Timestamp(b).normalize()
+    m0, cuoi = b.replace(day=1), (b + pd.offsets.MonthEnd(0)).normalize()
+    con = (cuoi - b).days
+    x = sl(frame, m0, b)
+    x = x[x["Giá Trị"].notna() & (pd.to_numeric(x["Trọng Số"], errors="coerce") > 0)] if not x.empty else x
+    if con <= 0 or x.empty:
+        return ""
+    w = float(x["Trọng Số"].sum())
+    v = wavg(x["Giá Trị"], x["Trọng Số"])
+    w_con = w / max(x["Ngày"].nunique(), 1) * con
+    r = (target * (w + w_con) - v * w) / w_con
+    dau = (f"Lũy kế tháng {v:,.2f}% · " if a is not None and pd.Timestamp(a).normalize() != m0 else "") + "Về đích tháng:"
+    if hib:
+        if r > 100:
+            tot_da = (v * w + 100 * w_con) / (w + w_con)
+            return (f"{dau} không thể, kể cả đạt 100% mỗi ngày trong {con} ngày còn lại, tháng chỉ lên "
+                    f"được {tot_da:,.2f}%")
+        if r <= 0:
+            return f"{dau} đã chắc chắn đạt KPI tháng"
+        return f"{dau} cần ≥ {r:,.2f}%/ngày trong {con} ngày còn lại"
+    if r < 0:
+        tot_da = v * w / (w + w_con)
+        return (f"{dau} không thể, kể cả 0% mỗi ngày trong {con} ngày còn lại, tháng chỉ xuống được "
+                f"{tot_da:,.2f}%")
+    if r >= 100:
+        return f"{dau} đã chắc chắn đạt KPI tháng"
+    return f"{dau} cần ≤ {r:,.2f}%/ngày trong {con} ngày còn lại"
+
+
+def kpi_progress(name: str, value: float | None, target: float, hib: bool = True, dich: str = "") -> bool | None:
     """Một dòng tiến độ KPI: ô số bên trái (thực tế, KPI, đạt/chưa, thiếu bao nhiêu) và thanh ngang bên phải
     có vùng đỏ/xanh, thanh thực tế và vạch KPI — nhìn là biết KPI bao nhiêu, đang đứng ở đâu.
     hib=False: chỉ số càng thấp càng tốt (tỷ lệ trả hàng). Trả về True/False (đạt/chưa), None nếu không có số."""
     c1, c2 = st.columns([1, 2.3], vertical_alignment="center")
-    kpi_txt = f"KPI {'≥' if hib else '≤'} {target:,.2f}%"
+    kpi_line = (f"<span title='{esc(KPI_DINH_NGHIA[kpi_ten()])}'>{kpi_ten()} ⓘ</span> "
+                f"{'≥' if hib else '≤'} {kpi_txt(target)}%")
     if value is None:
         with c1:
             st.markdown(f"<div class='kpi-box'><div class='kpi-name'>{esc(name)}</div>"
-                        f"<div class='kpi-val muted'>{NO_DATA}</div><div class='kpi-target'>{kpi_txt}</div>"
+                        f"<div class='kpi-val muted'>{NO_DATA}</div><div class='kpi-target'>{kpi_line}</div>"
                         f"<span class='kpi-chip'>Chưa có số liệu</span></div>", unsafe_allow_html=True)
         return None
     ok = value >= target if hib else value <= target
@@ -1707,7 +2274,8 @@ def kpi_progress(name: str, value: float | None, target: float, hib: bool = True
     with c1:
         st.markdown(f"<div class='kpi-box {'ok' if ok else 'bad'}'><div class='kpi-name'>{esc(name)}</div>"
                     f"<div class='kpi-val {'ok' if ok else 'bad'}'>{value:,.2f}%</div>"
-                    f"<div class='kpi-target'>{kpi_txt}</div>{chip}</div>", unsafe_allow_html=True)
+                    f"<div class='kpi-target'>{kpi_line}</div>{chip}"
+                    + (f"<div class='kpi-dich'>{esc(dich)}</div>" if dich else "") + "</div>", unsafe_allow_html=True)
     scale = 100.0 if hib else max(target * 2.0, value * 1.25, 10.0)
     xanh, do = "#E8F6EC", "#FDECEE"
     steps = ([{"range": [0, target], "color": do}, {"range": [target, scale], "color": xanh}] if hib else
@@ -1725,7 +2293,7 @@ def kpi_progress(name: str, value: float | None, target: float, hib: bool = True
     gan = abs(xk - xv) < 0.12
     fig.add_annotation(x=xk, y=0.66, xref="paper", yref="paper", yanchor="bottom", showarrow=False,
                        xanchor=("right" if gan and xk < xv else "left" if gan else "center"),
-                       text=f"<b>KPI {target:g}%</b>", font=dict(size=13, color=TEXT))
+                       text=f"<b>{kpi_ten()} {kpi_txt(target)}%</b>", font=dict(size=13, color=TEXT))
     # Số thực tế ghi TRONG đầu thanh (chữ trắng); thanh quá ngắn thì ghi ngay sau đầu thanh.
     trong = xv >= 0.15
     fig.add_annotation(x=xv - 0.006 if trong else xv + 0.006, y=0.37, xref="paper", yref="paper",
@@ -1903,8 +2471,8 @@ def render_rank_image(rows: pd.DataFrame, title: str, subtitle: str, footer: str
             d.text((x_rank + 21 * S, cy), str(rank_no), font=f_td, fill=c_muted, anchor="mm")
         name = fit(str(r[1]), f_tdb if top else f_td, r_gan - x_name - 150 * S)
         d.text((x_name, cy), name, font=f_tdb if top else f_td, fill=c_text, anchor="lm")
-        d.text((r_gan, cy), f"{int(r[2]):,}", font=f_td, fill=c_text, anchor="rm")
-        d.text((r_gtc, cy), f"{int(r[3]):,}", font=f_td, fill=c_text, anchor="rm")
+        d.text((r_gan, cy), f"{fmt_int(int(r[2]))}", font=f_td, fill=c_text, anchor="rm")
+        d.text((r_gtc, cy), f"{fmt_int(int(r[3]))}", font=f_td, fill=c_text, anchor="rm")
         pct = float(r[4])
         passed = pct >= threshold
         bh = 16 * S
@@ -1930,6 +2498,141 @@ def render_rank_image(rows: pd.DataFrame, title: str, subtitle: str, footer: str
     img.save(buf, format="PNG", compress_level=6)   # optimize=True chậm gấp ~3 lần mà chỉ nhẹ hơn ~2%
     return buf.getvalue()
 
+
+
+# Xếp loại %GTC 4 bậc (bảng xếp hạng + ảnh): thay Đạt/Chưa để người chưa tới 80% vẫn thấy bậc kế tiếp cần lên.
+XEP_LOAI = [(90.0, "Xuất sắc", "#7048E8"), (80.0, "Đạt", "#2B8A3E"), (70.0, "Cố lên", "#F08C00"),
+            (-1e9, "Cảnh báo", "#DC3545")]
+BUT_PHA_TOP = 3           # số người tăng %GTC nhiều nhất so với kỳ trước được gắn nhãn "⬆ Bứt phá"
+
+
+def xep_loai(pct) -> tuple[str, str]:
+    """(tên bậc, màu hex) theo %GTC."""
+    v = float(pct) if pct is not None and not pd.isna(pct) else 0.0
+    for nguong, ten, mau in XEP_LOAI:
+        if v >= nguong:
+            return ten, mau
+    return XEP_LOAI[-1][1], XEP_LOAI[-1][2]
+
+
+def render_rank_image_ca(rows: pd.DataFrame, ca_ds: list[str], title: str, subtitle: str, footer: str,
+                         ca_chon: str | None = None, threshold: float = 80.0) -> bytes:
+    """Ảnh bảng xếp hạng có nhóm cột THEO CA và TỔNG, mỗi nhóm 3 cột riêng: Đơn gán · Đơn GTC · %GTC.
+    `rows`: Hạng, Nhân viên, rồi mỗi ca c trong `ca_ds` ba cột f"{c}_gan", f"{c}_gtc", f"{c}_pct" (NaN = không làm ca đó),
+    và Tổng: "T_gan", "T_gtc", "T_pct". `ca_chon`: ca đang lọc (nhóm cột đó tô nền nhạt)."""
+    S = 2
+    n_ca = len(ca_ds)
+    PAD = 40 * S
+    w_gan, w_gtc, w_pct = 112 * S, 112 * S, 122 * S            # bề rộng 3 cột con của mỗi nhóm
+    w_nhom = w_gan + w_gtc + w_pct
+    x_rank, x_name = PAD + 14 * S, PAD + 100 * S
+    co_tag = "but_pha" in rows.columns and rows["but_pha"].notna().any()
+    x_ca0 = x_name + (360 + (170 if co_tag else 0)) * S         # mép trái nhóm ca đầu tiên (rộng thêm cho nhãn Bứt phá)
+    gap = 16 * S
+    x_t0 = x_ca0 + (w_nhom + gap) * n_ca                        # mép trái nhóm Tổng
+    w_xl = 190 * S                                              # cột Đánh giá (chấm màu + tên bậc)
+    W = x_t0 + w_nhom + 24 * S + w_xl + PAD
+    HEAD_H, TH_H, ROW_H, FOOT_H = 170 * S, 96 * S, 62 * S, 70 * S
+    n = len(rows)
+    H = HEAD_H + 24 * S + TH_H + ROW_H * n + FOOT_H
+    c_primary, c_accent = _rgb(PRIMARY), _rgb(ACCENT)
+    c_text, c_muted, c_line = _rgb(TEXT), _rgb(MUTED), _rgb(LINE)
+    c_ok, c_zebra, c_cam = _rgb(SUCCESS), (247, 250, 252), (184, 98, 0)
+    img = Image.new("RGB", (W, H), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    f_th, f_grp = _font(True, 19 * S), _font(True, 21 * S)
+    f_td, f_tdb = _font(False, 24 * S), _font(True, 24 * S)
+    f_small = _font(False, 21 * S)
+
+    def fit(t, f, max_w):
+        if d.textlength(t, font=f) <= max_w:
+            return t
+        while t and d.textlength(t + "…", font=f) > max_w:
+            t = t[:-1]
+        return t + "…"
+
+    def nhom_x(i):                     # mép trái nhóm i (0..n_ca-1 là các ca, n_ca là Tổng)
+        return x_ca0 + (w_nhom + gap) * i if i < n_ca else x_t0
+
+    def cot_phai(i):                   # mép phải 3 cột con của nhóm i
+        x0 = nhom_x(i)
+        return x0 + w_gan - 10 * S, x0 + w_gan + w_gtc - 10 * S, x0 + w_nhom - 10 * S
+
+    _draw_header(img, d, W, title, subtitle, S, HEAD_H)
+    y0 = HEAD_H + 24 * S
+    d.rectangle([PAD, y0, W - PAD, y0 + TH_H], fill=(232, 243, 250))
+    i_chon = ca_ds.index(ca_chon) if ca_chon in ca_ds else None
+    if i_chon is not None:
+        d.rectangle([nhom_x(i_chon), y0, nhom_x(i_chon) + w_nhom, y0 + TH_H], fill=(214, 233, 246))
+    y_g, y_c = y0 + 28 * S, y0 + 70 * S
+    d.text((x_rank, y_c), "HẠNG", font=f_th, fill=c_primary, anchor="lm")
+    d.text((x_name, y_c), "NHÂN VIÊN", font=f_th, fill=c_primary, anchor="lm")
+    for i in range(n_ca + 1):
+        x0 = nhom_x(i)
+        d.text((x0 + w_nhom // 2, y_g), ca_ds[i] if i < n_ca else "TỔNG", font=f_grp,
+               fill=c_primary if i < n_ca else c_text, anchor="mm")
+        d.line([x0 + 6 * S, y_g + 16 * S, x0 + w_nhom - 6 * S, y_g + 16 * S], fill=c_primary, width=S)
+        r1, r2, r3 = cot_phai(i)
+        d.text((r1, y_c), "GÁN", font=f_th, fill=c_primary, anchor="rm")
+        d.text((r2, y_c), "GTC", font=f_th, fill=c_primary, anchor="rm")
+        d.text((r3, y_c), "%GTC", font=f_th, fill=c_primary, anchor="rm")
+    x_xl = x_t0 + w_nhom + 24 * S
+    d.text((x_xl, y_c), "ĐÁNH GIÁ", font=f_th, fill=c_primary, anchor="lm")
+    f_tag = _font(True, 17 * S)
+    c_bp = _rgb("#C2255C")
+    y = y0 + TH_H
+    for k, r in enumerate(rows.to_dict("records")):
+        rank_no = int(r["Hạng"])
+        top = rank_no in MEDAL_RGB
+        bg = MEDAL_BG[rank_no] if top else (c_zebra if k % 2 else (255, 255, 255))
+        d.rectangle([PAD, y, W - PAD, y + ROW_H], fill=bg)
+        if i_chon is not None:
+            d.rectangle([nhom_x(i_chon), y, nhom_x(i_chon) + w_nhom, y + ROW_H],
+                        fill=tuple(max(0, v - 10) for v in bg))
+        d.line([PAD, y + ROW_H, W - PAD, y + ROW_H], fill=c_line, width=S)
+        cy = y + ROW_H // 2
+        if top:
+            rad = 20 * S
+            cx = x_rank + rad
+            d.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=MEDAL_RGB[rank_no])
+            d.text((cx, cy), str(rank_no), font=f_tdb, fill=(255, 255, 255), anchor="mm")
+        else:
+            d.text((x_rank + 20 * S, cy), str(rank_no), font=f_td, fill=c_muted, anchor="mm")
+        f_nm = f_tdb if top else f_td
+        tag = f"Bứt phá +{r['but_pha']:.1f}" if pd.notna(r.get("but_pha", np.nan)) else ""
+        w_tag = d.textlength(tag, font=f_tag) + 44 * S if tag else 0
+        ten = fit(str(r["Nhân viên"]), f_nm, x_ca0 - x_name - 16 * S - (w_tag + 10 * S if tag else 0))
+        d.text((x_name, cy), ten, font=f_nm, fill=c_text, anchor="lm")
+        if tag:                        # nhãn Bứt phá ngay sau tên
+            tx = x_name + d.textlength(ten, font=f_nm) + 10 * S
+            th = 30 * S
+            d.rounded_rectangle([tx, cy - th // 2, tx + w_tag, cy + th // 2], radius=th // 2, fill=(252, 228, 236))
+            ax, ah = tx + 16 * S, 8 * S                # mũi tên lên (font không có ký tự ⬆)
+            d.polygon([(ax, cy - ah), (ax - ah, cy + 1 * S), (ax + ah, cy + 1 * S)], fill=c_bp)
+            d.rectangle([ax - 3 * S, cy, ax + 3 * S, cy + ah], fill=c_bp)
+            d.text((tx + 30 * S, cy), tag, font=f_tag, fill=c_bp, anchor="lm")
+        for i in range(n_ca + 1):
+            pre = f"{ca_ds[i]}_" if i < n_ca else "T_"
+            gan, gtc, pct = r.get(pre + "gan"), r.get(pre + "gtc"), r.get(pre + "pct")
+            r1, r2, r3 = cot_phai(i)
+            if pct is None or pd.isna(pct):
+                d.text((r3, cy), "—", font=f_td, fill=c_muted, anchor="rm")
+                continue
+            d.text((r1, cy), fmt_int(gan), font=f_td, fill=c_text, anchor="rm")
+            d.text((r2, cy), fmt_int(gtc), font=f_td, fill=c_text, anchor="rm")
+            dat = pct >= threshold
+            d.text((r3, cy), f"{pct:.1f}%" if i < n_ca else f"{pct:.2f}%", font=f_tdb,
+                   fill=(c_ok if dat else c_cam) if i < n_ca else _rgb(xep_loai(pct)[1]), anchor="rm")
+        ten_xl, mau_xl = xep_loai(r.get("dat_pct", r["T_pct"]))   # bậc theo %GTC dùng để xếp hạng
+        rd = 11 * S
+        d.ellipse([x_xl, cy - rd, x_xl + 2 * rd, cy + rd], fill=_rgb(mau_xl))
+        d.text((x_xl + 2 * rd + 12 * S, cy), ten_xl, font=f_tdb, fill=_rgb(mau_xl), anchor="lm")
+        y += ROW_H
+    d.text((PAD, y + FOOT_H // 2), footer, font=f_small, fill=c_muted, anchor="lm")
+    d.rectangle([PAD, y + FOOT_H - 4 * S, W - PAD, y + FOOT_H - 1 * S], fill=c_primary)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", compress_level=6)
+    return buf.getvalue()
 
 
 @img_cache
@@ -2139,8 +2842,8 @@ def render_td_table_image(rows: pd.DataFrame, title: str, subtitle: str, footer:
         fn = f_tdb if prized else f_td
         d.text((126 * S, cy), _fit_text(d, str(ten), fn, 384 * S), font=fn, fill=c_text, anchor="lm")
         d.text((520 * S, cy), _fit_text(d, str(bc), f_td, 210 * S), font=f_td, fill=c_muted, anchor="lm")
-        d.text((820 * S, cy), f"{int(gan):,}", font=f_td, fill=c_text, anchor="rm")
-        d.text((940 * S, cy), f"{int(gtc):,}", font=f_td, fill=c_text, anchor="rm")
+        d.text((820 * S, cy), f"{fmt_int(int(gan))}", font=f_td, fill=c_text, anchor="rm")
+        d.text((940 * S, cy), f"{fmt_int(int(gtc))}", font=f_td, fill=c_text, anchor="rm")
         d.text((1110 * S, cy), f"{float(now):.2f}%", font=f_tdb,
                fill=c_ok if float(now) >= 80 else c_text, anchor="rm")
         d.text((1280 * S, cy), f"{float(prev):.2f}%", font=f_td, fill=c_muted, anchor="rm")
@@ -2409,10 +3112,18 @@ tuyệt đối không suy đoán hay bịa số. Viết ngắn gọn. Kết thú
 
     result = st.session_state.ai_cache.get(key)
     if result:
-        st.markdown(f"<div class='ghn-alert'>{result}</div>", unsafe_allow_html=True)
-        if st.button("GỬI LÊN NHÓM TELEGRAM", key=f"tele_adv_{key}"):
+        # chặn thẻ HTML trong câu trả lời AI (không cho chèn mã vào trang), giữ nguyên chữ và xuống dòng
+        safe = str(result).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        st.markdown(f"<div class='ghn-alert'>{safe}</div>", unsafe_allow_html=True)
+        if _can_send() and st.button("GỬI LÊN NHÓM TELEGRAM", key=f"tele_adv_{key}"):
             ok, msg = send_telegram(f"[{tab_label.upper()}]\n\n" + result.replace("*", ""))
             (st.success if ok else st.error)(msg)
+
+
+def _can_send() -> bool:
+    """Chỉ quản lý khu vực mới gửi thông báo / ảnh lên Telegram, GTalk. NVXL chỉ xem."""
+    auth = st.session_state.get("auth") or {}
+    return ACCOUNTS.get(auth.get("id"), {}).get("role") == "Giám Đốc.AM"
 
 
 def _tele_enabled() -> bool:
@@ -2442,6 +3153,8 @@ def _tele_call(method: str, data: dict, files: dict | None = None) -> tuple[bool
 
 
 def send_telegram(text: str):
+    if not _can_send():
+        return False, "Chỉ Quản lý khu vực được gửi thông báo."
     if not _tele_enabled():
         return False, "Chưa cấu hình TELEGRAM_TOKEN / TELEGRAM_CHAT_ID."
     chunks = [text[i:i + 3800] for i in range(0, len(text), 3800)] or [""]
@@ -2634,6 +3347,8 @@ def send_rank_everywhere(png: bytes, text: str, filename: str, use_telegram: boo
     """Gửi cùng một ảnh + thông báo tới Telegram và/hoặc nhiều nhóm GTalk.
     Một nơi lỗi không làm dừng các nơi còn lại. Trả danh sách (nơi nhận, thành công, thông điệp)."""
     results: list[tuple[str, bool, str]] = []
+    if not _can_send():
+        return [("Gửi thông báo", False, "Chỉ Quản lý khu vực được gửi thông báo.")]
     if use_telegram:
         ok, msg = send_telegram_photo(png, text, filename)
         results.append(("Telegram", ok, msg))
@@ -2701,35 +3416,81 @@ Một câu kêu gọi cho {tiep_theo}, nhắc xem ảnh bảng xếp hạng đí
 LUONG_LOW = {"min": 300_000, "pct": 75, "ngay": 3}   # mặc định cảnh báo lương thấp
 
 
+LUONG_MIN_NGAY = 3    # dưới 3 ngày dữ liệu thì không vẽ biểu đồ theo ngày (cột thành sợi chỉ, trục lệch)
+
+
+def ve_luong_don(g: pd.DataFrame) -> None:
+    """Vẽ biểu đồ tổng lương + đơn GTC/LTC theo ngày; kỳ mới có ít ngày thì ghi chú thay vì vẽ biểu đồ vỡ."""
+    n = int(g["Ngày"].nunique()) if g is not None and not g.empty else 0
+    if n < LUONG_MIN_NGAY:
+        note(f"Kỳ đang xem mới có {n} ngày dữ liệu lương. Biểu đồ theo ngày sẽ hiện khi có từ "
+             f"{LUONG_MIN_NGAY} ngày; số liệu tổng xem ở các ô phía trên.")
+        return
+    plot_chart(luong_don_fig(g), width="stretch")
+
+
 def luong_don_fig(g: pd.DataFrame, title: str = "Tổng lương, đơn GTC và LTC theo ngày"):
-    """Tổng lương theo ngày kèm số đơn: cột Đơn GTC và Đơn LTC (trục trái, dải dưới),
-    đường Tổng lương (trục phải, dải trên) để nhãn số của cột và của đường không đè nhau.
-    `g`: Ngày | Lương | GTC | LTC (mỗi ngày một dòng, chỉ những ngày có dữ liệu)."""
+    """Tổng lương theo ngày kèm số đơn, mỗi loại số một hàng riêng chung trục ngày (nhãn không đè nhau).
+    `g`: Ngày | Lương | GTC | LTC [| Gán] (mỗi ngày một dòng, chỉ những ngày có dữ liệu).
+    Có cột Gán thì vẽ 3 hàng: %GTC (= đơn GTC ÷ đơn gán), Tổng lương, cột Đơn gán / GTC / LTC."""
     g = g.sort_values("Ngày")
-    many = len(g) > 10
-    fig = make_subplots(specs=[[{"secondary_y": True}]])
-    fig.add_trace(go.Bar(x=g["Ngày"], y=g["GTC"], name="Đơn GTC", marker_color=PRIMARY, marker_line_width=0,
-                         text=point_labels(g["GTC"], num_label), textposition="outside", cliponaxis=False,
-                         textangle=-90 if many else 0, textfont=dict(color=PRIMARY, **LABEL_FONT),
-                         hovertemplate="%{x|%d/%m}<br>Đơn GTC %{y:,.0f}<extra></extra>"), secondary_y=False)
-    fig.add_trace(go.Bar(x=g["Ngày"], y=g["LTC"], name="Đơn LTC", marker_color=ACCENT, marker_line_width=0,
-                         text=point_labels(g["LTC"], num_label), textposition="outside",
-                         textangle=-90 if many else 0, textfont=dict(color=ACCENT, **LABEL_FONT), cliponaxis=False,
-                         hovertemplate="%{x|%d/%m}<br>Đơn LTC %{y:,.0f}<extra></extra>"), secondary_y=False)
-    fig.add_trace(go.Scatter(x=g["Ngày"], y=g["Lương"], name="Tổng lương (đ)", mode="lines+markers+text",
-                             line=dict(color=SUCCESS, width=3), marker=dict(size=7),
-                             text=point_labels(g["Lương"], money_label), textposition="top center",
-                             textfont=dict(color=SUCCESS, **LABEL_FONT), cliponaxis=False,
-                             hovertemplate="%{x|%d/%m}<br>Tổng lương %{y:,.0f} đ<extra></extra>"), secondary_y=True)
-    fig.update_layout(title=title, barmode="group", bargap=0.25, height=420, margin=dict(t=90, b=90))
-    don_max = float(pd.concat([g["GTC"], g["LTC"]]).max()) if len(g) else 1.0
-    fig.update_yaxes(title_text="Số đơn", range=[0, max(don_max, 1.0) * 1.7], secondary_y=False)
-    lmax = float(g["Lương"].max()) if g["Lương"].notna().any() else 1.0
-    fig.update_yaxes(title_text="Tổng lương (đ)", secondary_y=True, showgrid=False,
-                     range=[-1.4 * lmax, 1.2 * lmax], tickvals=[0, lmax / 2, lmax],
-                     ticktext=[money_label(v) for v in (0, lmax / 2, lmax)])
-    fig.update_xaxes(title_text="", tickformat="%d/%m")
+    if "Gán" in g.columns and pd.to_numeric(g["Gán"], errors="coerce").fillna(0).sum() > 0:
+        return _luong_gan_fig(g, "%GTC, tổng lương, đơn gán, GTC và LTC theo ngày"
+                              if title == "Tổng lương, đơn GTC và LTC theo ngày" else title)
+    # Hàng trên: tổng lương (trục tiền phóng theo dữ liệu); hàng dưới: đơn GTC và đơn LTC từ 0.
+    fig = two_row_fig(g["Ngày"], [("Đơn GTC", g["GTC"], PRIMARY), ("Đơn LTC", g["LTC"], COL_LTC)],
+                      [("Tổng lương (đ)", g["Lương"], SUCCESS, "circle")], title,
+                      line_pct=False, line_title="Tổng lương (đ)", height=480)
     return fig
+
+
+def _luong_gan_fig(g: pd.DataFrame, title: str):
+    """3 hàng chung trục ngày: %GTC, Tổng lương, cột Đơn gán / Đơn GTC / Đơn LTC."""
+    x = g["Ngày"]
+    gan = pd.to_numeric(g["Gán"], errors="coerce")
+    r = np.where(gan > 0, pd.to_numeric(g["GTC"], errors="coerce") / gan.where(gan > 0) * 100, np.nan)
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[0.3, 0.3, 0.4], vertical_spacing=0.06)
+    # Hàng 1: %GTC (trục phóng theo dữ liệu)
+    fig.add_trace(go.Scatter(x=x, y=r, name="% GTC", mode="lines+markers+text", line=dict(color=PRIMARY, width=3),
+                             marker=dict(size=7, line=dict(width=1.5, color="#FFF")),
+                             text=key_labels(r, pct_label), textposition="top center", cliponaxis=False,
+                             textfont=dict(color=PRIMARY, **LABEL_FONT),
+                             hovertemplate="%{x|%d/%m}<br>%GTC %{y:.2f}%<extra></extra>"), row=1, col=1)
+    rng = zoom_range(r, True)
+    fig.update_yaxes(title_text="%GTC", ticksuffix="%", row=1, col=1, **({"range": rng} if rng else {}))
+    # Hàng 2: tổng lương
+    fig.add_trace(go.Scatter(x=x, y=g["Lương"], name="Tổng lương (đ)", mode="lines+markers+text",
+                             line=dict(color=SUCCESS, width=3), marker=dict(size=7, line=dict(width=1.5, color="#FFF")),
+                             text=key_labels(g["Lương"], money_label), textposition="top center", cliponaxis=False,
+                             textfont=dict(color=SUCCESS, **LABEL_FONT),
+                             hovertemplate="%{x|%d/%m}<br>Tổng lương %{y:,.0f} đ<extra></extra>"), row=2, col=1)
+    rng_l = zoom_range(g["Lương"], False)
+    fig.update_yaxes(title_text="Tổng lương", row=2, col=1, **({"range": rng_l} if rng_l else {}))
+    if rng_l:
+        tv = list(np.linspace(rng_l[0], rng_l[1], 4))[1:]
+        fig.update_yaxes(tickvals=tv, ticktext=[money_label(v) for v in tv], row=2, col=1)
+    # Hàng 3: số đơn, trục từ 0
+    nhieu = len(g) > 10
+    cot = [("Đơn gán", gan, COL_VOL), ("Đơn GTC", g["GTC"], PRIMARY), ("Đơn LTC", g["LTC"], COL_LTC)]
+    for name, y, color in cot:
+        fig.add_trace(go.Bar(x=x, y=y, name=name, marker_color=color, marker_line_width=0,
+                             text=point_labels(y, num_label), textposition="outside", cliponaxis=False,
+                             textangle=-90 if nhieu else 0, textfont=dict(color=MUTED, **LABEL_FONT),
+                             hovertemplate="%{x|%d/%m}<br>" + name + " %{y:,.0f}<extra></extra>"), row=3, col=1)
+    bmax = max(float(np.nan_to_num(pd.to_numeric(pd.Series(list(y)), errors="coerce").max())) for _, y, _ in cot) or 1.0
+    fig.update_yaxes(title_text="Số đơn", row=3, col=1, range=[0, bmax * 1.35])
+    fig.update_layout(title=title, height=640, barmode="group", bargap=0.2)
+    return fig
+
+
+def luong_ngay(ma: str, a, b) -> pd.Series:
+    """Tổng lương từng ngày của một nhân viên trong [a, b] (sheet Lương), index là Ngày."""
+    ln = DF_LUONG_NGAY
+    c_nv, c_t = pick_col(ln, [["nhan vien"]]), pick_col(ln, [["tong luong"]])
+    if ln.empty or not (c_nv and c_t):
+        return pd.Series(dtype=float)
+    x = ln[(ln[c_nv].map(staff_id) == ma) & (ln["Ngày"] >= a) & (ln["Ngày"] <= b)]
+    return pd.to_numeric(x[c_t], errors="coerce").groupby(x["Ngày"]).sum(min_count=1)
 
 
 def luong_staff_chart(ma: str, a, b):
@@ -2741,44 +3502,16 @@ def luong_staff_chart(ma: str, a, b):
     ns = ns[(ns["MaNV"] == ma) & (ns["Ngày"] >= a) & (ns["Ngày"] <= b)]
     ns = ns.groupby("Ngày")[["Gán", "GTC"]].sum()
     ns = ns[(ns["Gán"] > 0) | (ns["GTC"] > 0)]
-    ln = DF_LUONG_NGAY
-    c_nv, c_t = pick_col(ln, [["nhan vien"]]), pick_col(ln, [["tong luong"]])
-    luong = pd.Series(dtype=float)
-    if c_nv and c_t:
-        x = ln[(ln[c_nv].map(staff_id) == ma) & (ln["Ngày"] >= a) & (ln["Ngày"] <= b)]
-        luong = x.groupby("Ngày")[c_t].sum()
+    luong = luong_ngay(ma, a, b)
     # Chỉ những ngày có đơn hoặc có lương; ngày nghỉ không hiện trên trục.
     days = pd.DatetimeIndex(sorted(set(ns.index) | set(luong.dropna().index))) if len(ns) or len(luong) \
         else pd.DatetimeIndex([b])
     ns = ns.reindex(days)
     luong = luong.reindex(days)
-    fig = make_subplots(specs=[[{"secondary_y": True}]])
-    fig.add_trace(go.Bar(x=days, y=ns["Gán"], name="Đơn gán", marker_color=PRIMARY_SOFT,
-                         marker_line_width=0, hoverinfo="x+y+name",
-                         text=point_labels(ns["Gán"], num_label), textposition="outside",
-                         textfont=dict(color=MUTED, **LABEL_FONT), cliponaxis=False), secondary_y=False)
-    fig.add_trace(go.Bar(x=days, y=ns["GTC"], name="Đơn GTC", marker_color=PRIMARY,
-                         marker_line_width=0, hoverinfo="x+y+name",
-                         text=point_labels(ns["GTC"], num_label), textposition="inside", insidetextanchor="end",
-                         textangle=-90 if len(days) > 10 else 0,
-                         textfont=dict(color="#FFFFFF", **LABEL_FONT)), secondary_y=False)
-    fig.add_trace(go.Scatter(x=days, y=luong, name="Lương ngày (đ)", mode="lines+markers+text",
-                             connectgaps=False, line=dict(color=SUCCESS, width=3), marker=dict(size=7),
-                             hovertemplate="%{x|%d/%m}<br>Lương %{y:,.0f} đ<extra></extra>",
-                             text=point_labels(luong, money_label, 14), textposition="top center",
-                             cliponaxis=False, textfont=dict(color=SUCCESS, **LABEL_FONT)),
-                  secondary_y=True)
-    fig.update_layout(barmode="overlay", height=440,
-                      title="Đơn gán · GTC · Lương ngày")   # khoảng ngày thật ghi ở dòng dưới tiêu đề
-    fig.update_yaxes(title_text="Số đơn", secondary_y=False)
-    # Cột dồn xuống dải dưới, đường lương lên dải trên để nhãn không đè nhau (như band_axes nhưng trục tiền).
-    fig.update_yaxes(range=[0, max(float(ns["Gán"].max()) if ns["Gán"].notna().any() else 1.0, 1.0) * 1.6],
-                     secondary_y=False)
-    lmax = float(luong.max()) if luong.notna().any() else 1.0
-    fig.update_yaxes(title_text="Lương (đ)", secondary_y=True, showgrid=False,
-                     range=[-1.4 * lmax, 1.15 * lmax], tickvals=[0, lmax / 2, lmax],
-                     ticktext=[money_label(v) for v in (0, lmax / 2, lmax)])
-    fig.update_xaxes(tickformat="%d/%m")
+    # Hàng trên: lương ngày (trục tiền phóng theo dữ liệu); hàng dưới: đơn gán / đơn GTC từ 0.
+    fig = two_row_fig(days, [("Đơn gán", ns["Gán"], COL_VOL), ("Đơn GTC", ns["GTC"], PRIMARY)],
+                      [("Lương ngày (đ)", luong, SUCCESS, "circle")], "Đơn gán · GTC · Lương ngày",
+                      line_pct=False, line_title="Lương (đ)", height=480)
     return fig
 
 
@@ -2874,15 +3607,23 @@ def luong_low_warning(LN: pd.DataFrame, a, b) -> None:
                 ("Lương TB/ngày công (VNĐ)", fmt_money(r["tb"]), sp_tb),
                 ("Trung vị bưu cục/ngày (VNĐ)", fmt_money(r["med"]), None),
                 ("Tổng lương (VNĐ)", fmt_money(r["t"]), spark_by_day(nv_ngay["t"])),
-                ("Ngày công (ngày)", f"{r['n']:,.0f}", None))):
+                ("Ngày công (ngày)", f"{fmt_int(r['n'])}", None))):
             with col:
                 st.markdown(metric_card(t, v, None, "đ", accent=t.startswith("Lương TB"), ky=fmt_ky(a, b),
                                         spark=sp), unsafe_allow_html=True)
         plot_chart(luong_staff_chart(low.index[dong[0]], a, b), width="stretch")
 
 
-def luong_tab(LN: pd.DataFrame, a, b, all_bc: bool) -> None:
-    """Tab Lương: số liệu từ sheet Lương (mỗi dòng là lương 1 nhân viên trong 1 ngày)."""
+def cung_ky(a, b) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Cùng kỳ tháng trước: cùng khoảng ngày lùi 1 tháng (16–27/11 -> 16–27/10; 31/03 -> 28 hoặc 29/02)."""
+    return pd.Timestamp(a) - pd.DateOffset(months=1), pd.Timestamp(b) - pd.DateOffset(months=1)
+
+
+def luong_tab(LN: pd.DataFrame, a, b, all_bc: bool, LN_ck: pd.DataFrame | None = None,
+              mot_nv: bool = False, LN_bc: pd.DataFrame | None = None, nv_chon: str | None = None) -> None:
+    """Tab Lương: số liệu từ sheet Lương (mỗi dòng là lương 1 nhân viên trong 1 ngày).
+    `LN_ck`: số liệu CÙNG KỲ tháng trước (cùng bộ lọc) để ghi tăng / giảm ở các ô và bảng nhân viên.
+    `mot_nv`: đang lọc một nhân viên -> ô "Số nhân viên" đổi thành "Số ngày công"."""
     section(f"Lương nhân viên {a:%d/%m/%Y} – {b:%d/%m/%Y}")
     c = {k: pick_col(LN, keys) for k, keys in {
         "nv": [["nhan vien"]], "tn": [["tham nien"]], "tong": [["tong luong"]],
@@ -2902,78 +3643,233 @@ def luong_tab(LN: pd.DataFrame, a, b, all_bc: bool) -> None:
     tong, ngay_cong = float(d["_tong"].sum()), float(d["_ngay"].sum())
     theo_ngay = d.assign(_g=pd.to_numeric(d["_giao"], errors="coerce")).groupby("Ngày").agg(
         t=("_tong", "sum"), n=("_ngay", "sum"), nv=("MaNV", "nunique"), g=("_g", "sum"))
-    k1, k2, k3, k4 = st.columns(4)
-    for col, (t, v, sub, sp, u) in zip((k1, k2, k3, k4), (
-            ("Tổng lương (VNĐ)", fmt_money(tong), f"{d['Ngày'].nunique()} ngày có dữ liệu",
-             spark_by_day(theo_ngay["t"]), "đ"),
-            ("Số nhân viên (người)", fmt_int(d['MaNV'].nunique()), f"{fmt_int(ngay_cong)} ngày công",
-             spark_by_day(theo_ngay["nv"]), "người"),
-            ("Lương TB / ngày công (VNĐ)", fmt_money(tong / ngay_cong if ngay_cong else 0), "Tổng lương ÷ ngày công",
-             spark_by_day(theo_ngay["t"] / theo_ngay["n"].where(theo_ngay["n"] > 0)), "đ"),
-            ("Đơn GTC tính lương (đơn)", fmt_int(d['_giao'].sum()), f"đơn LTC tính lương {fmt_int(d['_lay'].sum())}",
-             spark_by_day(theo_ngay["g"]), "đơn"))):
-        with col:
-            st.markdown(metric_card(t, v, None, u, sub=sub, accent=t.startswith("Tổng lương"), ky=fmt_ky(a, b),
-                                    spark=sp), unsafe_allow_html=True)
+
+    # ── Cùng kỳ tháng trước: cùng cách tính, cùng bộ lọc ─────────────────
+    pa, pb = cung_ky(a, b)
+    ck = pd.DataFrame()
+    if LN_ck is not None and not LN_ck.empty and c["nv"] and c["tong"] and c["tong"] in LN_ck.columns:
+        ck = LN_ck.copy()
+        ck["MaNV"] = ck[c["nv"]].map(staff_id)
+        num_ck = lambda k: pd.to_numeric(ck[c[k]], errors="coerce").fillna(0) if c[k] and c[k] in ck else 0  # noqa: E731
+        ck["_tong"], ck["_ngay"] = num_ck("tong"), (num_ck("ngay") if c["ngay"] else 1)
+        ck["_giao"], ck["_lay"] = num_ck("giao"), num_ck("lay")
+    co_ck = not ck.empty
+    tong_ck = float(ck["_tong"].sum()) if co_ck else 0.0
+    ngay_ck = float(ck["_ngay"].sum()) if co_ck else 0.0
+    gia_tri = {
+        "tong": (tong, tong_ck),
+        "nv": (float(d["MaNV"].nunique()), float(ck["MaNV"].nunique()) if co_ck else 0.0),
+        "tb": (tong / ngay_cong if ngay_cong else 0.0, tong_ck / ngay_ck if ngay_ck else 0.0),
+        "gtc": (float(pd.to_numeric(d["_giao"], errors="coerce").sum()),
+                float(ck["_giao"].sum()) if co_ck else 0.0),
+        "ltc": (float(pd.to_numeric(d["_lay"], errors="coerce").sum()),
+                float(ck["_lay"].sum()) if co_ck else 0.0),
+        "ngay": (ngay_cong, ngay_ck),
+    }
+    # Đơn giá TB / đơn = tổng lương ÷ (đơn giao + đơn lấy tính lương): mỗi đơn làm được bao nhiêu tiền lương
+    _sl = gia_tri["gtc"][0] + gia_tri["ltc"][0]
+    _sl_ck = gia_tri["gtc"][1] + gia_tri["ltc"][1]
+    gia_tri["dg"] = (tong / _sl if _sl else 0.0, tong_ck / _sl_ck if _sl_ck else 0.0)
+
+    ky_ck = f"{pa:%d/%m}–{pb:%d/%m}"
+
+    def so_sanh(k: str, them: str) -> tuple[float | None, str]:
+        """(chênh lệch so với cùng kỳ, dòng phụ "(+x%) so với cùng kỳ dd/mm–dd/mm"). Dòng này tô xanh/đỏ theo
+        tăng giảm nên chỉ ghi phần so sánh, không ghép thông tin khác vào."""
+        nay, truoc = gia_tri[k]
+        if not co_ck or not truoc:
+            return None, f"chưa có số cùng kỳ {ky_ck}"
+        return nay - truoc, f"({(nay - truoc) / truoc * 100:+.1f}%) so với cùng kỳ {ky_ck}"
+
+    theo_ngay["l"] = d.assign(_l=pd.to_numeric(d["_lay"], errors="coerce")).groupby("Ngày")["_l"].sum()
+    # Lọc một nhân viên: "Số nhân viên" luôn là 1 nên thay bằng "Số ngày công" của người đó.
+    o_nv = (("Số ngày công (ngày)", "ngay", fmt_int(ngay_cong), "", spark_by_day(theo_ngay["n"]), "ngày")
+            if mot_nv else
+            ("Số nhân viên (người)", "nv", fmt_int(d['MaNV'].nunique()), f"{fmt_int(ngay_cong)} ngày công",
+             spark_by_day(theo_ngay["nv"]), "người"))
+    # 2 hàng x 3 ô: hàng trên là TIỀN (tổng lương, lương TB / ngày công, đơn giá TB / đơn),
+    # hàng dưới là SỐ LƯỢNG (nhân viên hoặc ngày công, đơn GTC, đơn LTC).
+    o_tien = (
+        ("Tổng lương (VNĐ)", "tong", fmt_money(tong), f"{d['Ngày'].nunique()} ngày có dữ liệu",
+         spark_by_day(theo_ngay["t"]), "đ"),
+        ("Lương TB / ngày công (VNĐ)", "tb", fmt_money(tong / ngay_cong if ngay_cong else 0), "",
+         spark_by_day(theo_ngay["t"] / theo_ngay["n"].where(theo_ngay["n"] > 0)), "đ"),
+        ("Đơn giá TB / đơn (VNĐ)", "dg", fmt_money(gia_tri["dg"][0]), "",
+         spark_by_day(theo_ngay["t"] / (theo_ngay["g"] + theo_ngay["l"]).where((theo_ngay["g"] + theo_ngay["l"]) > 0)),
+         "đ"))
+    o_so = (
+        o_nv,
+        ("Đơn GTC tính lương (đơn)", "gtc", fmt_int(d['_giao'].sum()), "", spark_by_day(theo_ngay["g"]), "đơn"),
+        ("Đơn LTC tính lương (đơn)", "ltc", fmt_int(d['_lay'].sum()), "", spark_by_day(theo_ngay["l"]), "đơn"))
+    for hang in (o_tien, o_so):
+        for col, (t, k, v, them, sp, u) in zip(st.columns(3), hang):
+            delta, sub = so_sanh(k, them)
+            with col:
+                st.markdown(metric_card(t, v, delta, u, True, delta is not None, sub=sub,
+                                        accent=t.startswith("Tổng lương"), ky=fmt_ky(a, b), spark=sp),
+                            unsafe_allow_html=True)
 
     # Đơn GTC = "Đơn giao tính lương", Đơn LTC = "Đơn lấy tính lương" của chính sheet Lương
     # (đã đối chiếu: khớp số GTC của sheet Năng suất nhân viên).
-    g_day = (d.assign(_g=pd.to_numeric(d["_giao"], errors="coerce"), _l=pd.to_numeric(d["_lay"], errors="coerce"))
-               .groupby("Ngày", as_index=False).agg(Lương=("_tong", "sum"), GTC=("_g", "sum"), LTC=("_l", "sum")))
-    by_day = luong_don_fig(g_day)
+    # Đơn gán = "Số đơn gán Giao" của sheet Lương; %GTC = đơn GTC ÷ đơn gán (cùng sheet, cùng người, cùng ngày).
+    g_day = (d.assign(_g=pd.to_numeric(d["_giao"], errors="coerce"), _l=pd.to_numeric(d["_lay"], errors="coerce"),
+                      _n=pd.to_numeric(d["_gan"], errors="coerce"))
+               .groupby("Ngày", as_index=False).agg(Lương=("_tong", "sum"), GTC=("_g", "sum"), LTC=("_l", "sum"),
+                                                    Gán=("_n", "sum")))
+    by_day = g_day
     if all_bc:
-        cA, cB = st.columns([1.6, 1])
-        with cA:
-            plot_chart(by_day, width="stretch")
-        with cB:
-            g_bc = d.groupby("Bưu Cục", as_index=False)["_tong"].sum().sort_values("_tong")
-            fig_bc = px.bar(g_bc, x="_tong", y="Bưu Cục", orientation="h", title="Tổng lương theo bưu cục")
-            fig_bc.update_traces(marker_color=SUCCESS, text=[money_label(v) for v in g_bc["_tong"]],
-                                 textposition="outside", cliponaxis=False)
-            fig_bc.update_xaxes(title_text="VNĐ")
-            fig_bc.update_yaxes(title_text="")
-            fig_bc.update_layout(height=340, showlegend=False, margin=dict(t=80, b=60, r=80))
-            plot_chart(fig_bc, ky=fmt_ky(a, b), width="stretch")
+        ve_luong_don(by_day)
     else:
-        # Chọn một bưu cục: cạnh biểu đồ theo ngày là tổng lương từng nhân viên của bưu cục đó.
-        cA, cB = st.columns([1.3, 1])
-        with cA:
-            plot_chart(by_day, width="stretch")
-        with cB:
-            g_nv = d.groupby("MaNV").agg(ten=(c["nv"], "last"), t=("_tong", "sum")).sort_values("t")
-            fig_nv = go.Figure(go.Bar(
-                x=g_nv["t"], y=g_nv["ten"].map(staff_label), orientation="h", marker_color=SUCCESS,
-                text=[money_label(v) for v in g_nv["t"]], textposition="outside", cliponaxis=False,
-                hovertemplate="%{y}<br>%{x:,.0f} đ<extra></extra>"))
-            fig_nv.update_layout(title="Tổng lương theo nhân viên", showlegend=False,
-                                 height=max(340, 30 * len(g_nv) + 130), margin=dict(l=10, r=90, t=70, b=50))
-            fig_nv.update_xaxes(title_text="VNĐ")
-            fig_nv.update_yaxes(automargin=True, tickfont=dict(size=13))
-            plot_chart(fig_nv, ky=fmt_ky(a, b), width="stretch")
+        # Chọn một bưu cục: biểu đồ theo ngày rộng hết khung, tổng lương từng nhân viên nằm NGAY BÊN DƯỚI
+        # (cùng bố cục với khi xem tất cả bưu cục).
+        ve_luong_don(by_day)
+        g_nv = d.groupby("MaNV").agg(ten=(c["nv"], "last"), t=("_tong", "sum")).sort_values("t")
+        fig_nv = go.Figure(go.Bar(
+            x=g_nv["t"], y=g_nv["ten"].map(staff_label), orientation="h", marker_color=SUCCESS,
+            text=[money_label(v) for v in g_nv["t"]], textposition="outside", cliponaxis=False,
+            hovertemplate="%{y}<br>%{x:,.0f} đ<extra></extra>"))
+        x_max = float(g_nv["t"].max() or 0) or 1.0
+        tv = list(np.linspace(0, x_max * 1.15, 5))
+        fig_nv.update_layout(title="Tổng lương theo nhân viên", showlegend=False, bargap=0.3,
+                             height=max(340, 30 * len(g_nv) + 130), margin=dict(l=10, r=90, t=70, b=50))
+        fig_nv.update_xaxes(title_text="Tổng lương", range=[0, x_max * 1.15], tickvals=tv,
+                            ticktext=[money_label(v) for v in tv])
+        fig_nv.update_yaxes(automargin=True, tickfont=dict(size=13))
+        plot_chart(fig_nv, ky=fmt_ky(a, b), width="stretch")
+    # Tương quan năng suất – lương và đơn giá TB / đơn từng nhân viên (chuyển từ tab Sản lượng · Năng suất · Lương)
+    luong_nhan_vien(LN, LN_bc if LN_bc is not None else LN, a, b, nv_chon)
 
-    section("Bảng lương theo nhân viên")
-    agg_cols = {"Nhân viên": (c["nv"], "last"), "Bưu cục": ("Bưu Cục", "last"),
-                "Ngày công": ("_ngay", "sum"), "Đơn gán giao": ("_gan", "sum"),
-                "Đơn giao tính lương": ("_giao", "sum"), "Đơn lấy tính lương": ("_lay", "sum"),
-                "Tổng lương": ("_tong", "sum"), "Lương đảm bảo": ("_db", "sum")}
-    if c["tn"]:
-        agg_cols["Thâm niên"] = (c["tn"], "last")
-    t = d.sort_values("Ngày").groupby("MaNV").agg(**agg_cols).reset_index(drop=True)
-    t["Nhân viên"] = t["Nhân viên"].map(staff_label)
-    t["Giao TB/ngày"] = np.where(t["Ngày công"] > 0, t["Đơn giao tính lương"] / t["Ngày công"], 0)
-    t["Lương TB/ngày"] = np.where(t["Ngày công"] > 0, t["Tổng lương"] / t["Ngày công"], 0)
-    t = t.sort_values("Tổng lương", ascending=False).reset_index(drop=True)
-    t.insert(0, "Hạng", range(1, len(t) + 1))
-    order = ["Hạng", "Nhân viên", "Bưu cục"] + (["Thâm niên"] if c["tn"] else []) + [
-        "Ngày công", "Đơn gán giao", "Đơn giao tính lương", "Giao TB/ngày", "Đơn lấy tính lương",
-        "Tổng lương", "Lương TB/ngày", "Lương đảm bảo"]
-    t = t[order].rename(columns={k: f"{k} (đ)" for k in ("Tổng lương", "Lương TB/ngày", "Lương đảm bảo")})
-    for k in ("Tổng lương (đ)", "Lương TB/ngày (đ)", "Lương đảm bảo (đ)"):
-        t[k] = t[k].round(0)
-    so = st.column_config.NumberColumn(format="localized")
-    st.dataframe(t, hide_index=True, width="stretch", column_config={
-        k: so for k in t.columns if k not in ("Hạng", "Nhân viên", "Bưu cục", "Thâm niên", "Giao TB/ngày")}
-        | {"Giao TB/ngày": st.column_config.NumberColumn(format="%.1f")})
+
+# ── Tương quan sản lượng · năng suất · lương ───────────────────────────
+MAU_BC = CAT[:3]
+
+
+def luong_so_lieu(LN: pd.DataFrame) -> pd.DataFrame:
+    """Sheet Lương -> mỗi nhân viên mỗi ngày: MaNV, Nhân viên, Bưu Cục, Ngày, Gán, GTC, LTC, SL (= GTC + LTC),
+    Ngày công, Lương. Đơn giá / đơn = Lương ÷ SL; năng suất = SL ÷ ngày công; %GTC = GTC ÷ đơn gán giao."""
+    cols = ["MaNV", "Nhân viên", "Bưu Cục", "Ngày", "Gán", "GTC", "LTC", "SL", "Ngày công", "Lương"]
+    if LN is None or LN.empty:
+        return pd.DataFrame(columns=cols)
+    c = {k: pick_col(LN, keys) for k, keys in {
+        "nv": [["nhan vien"]], "tong": [["tong luong"]], "ngay": [["so ngay di lam"]],
+        "gan": [["so don gan giao"]], "giao": [["don giao tinh luong"]], "lay": [["don lay tinh luong"]]}.items()}
+    if not (c["nv"] and c["tong"]):
+        return pd.DataFrame(columns=cols)
+    num = lambda k: pd.to_numeric(LN[c[k]], errors="coerce").fillna(0) if c[k] else 0   # noqa: E731
+    d = pd.DataFrame({"MaNV": LN[c["nv"]].map(staff_id), "Nhân viên": LN[c["nv"]].map(staff_label),
+                      "Bưu Cục": LN["Bưu Cục"], "Ngày": LN["Ngày"], "Gán": num("gan"), "GTC": num("giao"),
+                      "LTC": num("lay"), "Ngày công": num("ngay") if c["ngay"] else 1.0, "Lương": num("tong")})
+    d["SL"] = d["GTC"] + d["LTC"]
+    return d[cols]
+
+
+def _chi_so(g: pd.DataFrame) -> pd.Series:
+    """Chỉ số gộp của một nhóm dòng: cộng tổng rồi mới chia (không lấy trung bình các tỷ lệ)."""
+    sl, nc, gan, luong = g["SL"].sum(), g["Ngày công"].sum(), g["Gán"].sum(), g["Lương"].sum()
+    return pd.Series({
+        "NV": g["MaNV"].nunique() if "MaNV" in g else 1, "Ngày công": nc, "Sản lượng": sl, "GTC": g["GTC"].sum(), "LTC": g["LTC"].sum(),
+        "Năng suất": sl / nc if nc else np.nan, "%GTC": g["GTC"].sum() / gan * 100 if gan else np.nan,
+        "Tổng lương": luong, "Lương/ngày": luong / nc if nc else np.nan, "Đơn giá/đơn": luong / sl if sl else np.nan})
+
+
+def luong_nhan_vien(LN: pd.DataFrame, LN_bc: pd.DataFrame, a, b, nv_chon: str | None) -> None:
+    """Tab Lương, phần từng nhân viên: tương quan năng suất – lương và đơn giá trung bình một đơn.
+    LN: số liệu đang lọc (bưu cục + nhân viên); LN_bc: cả bưu cục (không lọc nhân viên) để đặt nhân viên đang chọn
+    cạnh đồng nghiệp."""
+    d, dbc = luong_so_lieu(LN), luong_so_lieu(LN_bc)
+    ky = fmt_ky(a, b)
+    if d.empty or d["SL"].sum() == 0:
+        return
+    # ── Tương quan năng suất – lương từng nhân viên ─────────────────────
+    nen = dbc if nv_chon and not dbc.empty else d
+    nv = nen.groupby("MaNV").apply(_chi_so, include_groups=False).reset_index()
+    ten = nen.sort_values("Ngày").groupby("MaNV").agg(**{"Nhân viên": ("Nhân viên", "last"),
+                                                         "Bưu Cục": ("Bưu Cục", "last")}).reset_index()
+    nv = nv.merge(ten, on="MaNV")
+    nv = nv[(nv["Ngày công"] > 0) & (nv["Sản lượng"] > 0)]
+    if len(nv) >= 2:
+        section(f"Tương quan năng suất và lương từng nhân viên · {ky}")
+        x, y = nv["Năng suất"].astype(float), nv["Lương/ngày"].astype(float)
+        r = float(np.corrcoef(x, y)[0, 1]) if x.std() > 0 and y.std() > 0 else np.nan
+        he_so, chan = np.polyfit(x, y, 1) if x.std() > 0 else (np.nan, np.nan)
+        mau = {b_: mau_bc(b_) or MAU_BC[i % len(MAU_BC)] for i, b_ in enumerate(sorted(nv["Bưu Cục"].unique()))}
+        fig = go.Figure()
+        co_lon = float(nv["Ngày công"].max()) or 1.0
+        for b_, g in nv.groupby("Bưu Cục"):
+            fig.add_trace(go.Scatter(
+                x=g["Năng suất"], y=g["Lương/ngày"], mode="markers", name=b_,
+                marker=dict(color=mau[b_], size=(10 + 16 * g["Ngày công"] / co_lon), opacity=0.85,
+                            line=dict(width=1, color="#FFF")),
+                customdata=np.stack([g["Nhân viên"].map(esc), g["Ngày công"], g["Sản lượng"], g["%GTC"],
+                                     g["Đơn giá/đơn"]], axis=-1),
+                hovertemplate="<b>%{customdata[0]}</b><br>Năng suất %{x:.1f} đơn/ngày · %{customdata[1]:.0f} ngày công"
+                              "<br>Lương %{y:,.0f} đ/ngày · đơn giá %{customdata[4]:,.0f} đ/đơn"
+                              "<br>Sản lượng %{customdata[2]:,.0f} đơn · %GTC %{customdata[3]:.1f}%<extra></extra>"))
+        if nv_chon:
+            sel = nv[nv["Nhân viên"] == nv_chon]
+            if not sel.empty:
+                fig.add_trace(go.Scatter(x=sel["Năng suất"], y=sel["Lương/ngày"], mode="markers+text",
+                                         name="Đang chọn", text=[esc(nv_chon)], textposition="top center",
+                                         marker=dict(size=22, color="rgba(0,0,0,0)", line=dict(width=3, color=ACCENT)),
+                                         textfont=dict(color=ACCENT, size=12), hoverinfo="skip"))
+        if pd.notna(he_so):
+            xs = np.array([x.min(), x.max()])
+            fig.add_trace(go.Scatter(x=xs, y=he_so * xs + chan, mode="lines", name="Xu hướng",
+                                     line=dict(color=MUTED, dash="dash", width=1.5), hoverinfo="skip"))
+        mx, my = float(x.median()), float(y.median())
+        fig.add_vline(x=mx, line=dict(color=LINE, width=1.5, dash="dot"))
+        fig.add_hline(y=my, line=dict(color=LINE, width=1.5, dash="dot"))
+        for gx, gy, txt in ((1, 1, "Năng suất cao · lương cao"), (0, 1, "Năng suất thấp · lương cao"),
+                            (1, 0, "Năng suất cao · lương thấp"), (0, 0, "Năng suất thấp · lương thấp")):
+            fig.add_annotation(xref="x domain", yref="y domain", x=0.99 if gx else 0.01, y=0.98 if gy else 0.02,
+                               xanchor="right" if gx else "left", yanchor="top" if gy else "bottom",
+                               text=txt, showarrow=False, font=dict(size=11, color=MUTED))
+        buoc = next((b_ for b_ in (50_000, 100_000, 200_000, 250_000, 500_000)
+                     if (float(y.max()) - float(y.min())) / b_ <= 6), 1_000_000)
+        tv = list(np.arange(np.floor(float(y.min()) / buoc) * buoc, float(y.max()) + buoc, buoc))
+        fig.update_yaxes(title_text="Lương TB / ngày công", tickvals=tv, ticktext=[money_label(v) for v in tv])
+        fig.update_xaxes(title_text="Năng suất (đơn tính lương / ngày công)")
+        fig.update_layout(height=470, title="Năng suất và lương trung bình mỗi ngày công (cỡ chấm: số ngày công)",
+                          legend=dict(orientation="h", y=-0.18), margin=dict(t=90, b=90))
+        plot_chart(fig, ky=ky, width="stretch")
+        if pd.notna(r):
+            muc = ("rất chặt" if abs(r) >= 0.8 else "khá chặt" if abs(r) >= 0.6 else "vừa" if abs(r) >= 0.4 else "yếu")
+            st.markdown(
+                f"<div class='ghn-alert ok'><span class='a-tag tag-ok'>TƯƠNG QUAN</span>"
+                f"Hệ số tương quan năng suất – lương <b>r = {r:.2f}</b> ({muc}): "
+                f"{'lương đi cùng chiều năng suất' if r > 0 else 'lương đi ngược chiều năng suất'}. "
+                f"Theo đường xu hướng, mỗi <b>+10 đơn/ngày</b> ứng với khoảng "
+                f"<b>{fmt_money(abs(he_so) * 10)}</b> lương/ngày {'tăng thêm' if he_so > 0 else 'giảm đi'}. "
+                f"Đường chấm: trung vị ({mx:,.1f} đơn/ngày · {fmt_money(my)}/ngày); người ở góc "
+                f"<b>năng suất cao · lương thấp</b> là đơn giá mỗi đơn thấp (tuyến nhiều đơn rẻ / ít đơn lấy).</div>",
+                unsafe_allow_html=True)
+
+        # ── 4. Đơn giá TB / đơn từng nhân viên ───────────────────────────
+        section(f"Đơn giá trung bình một đơn của từng nhân viên · {ky}")
+        g = nv.sort_values("Đơn giá/đơn")
+        tb_bc = nen.groupby("Bưu Cục").apply(lambda z: z["Lương"].sum() / z["SL"].sum() if z["SL"].sum() else np.nan,
+                                             include_groups=False)
+        fig = go.Figure(go.Bar(
+            x=g["Đơn giá/đơn"], y=g["Nhân viên"].map(esc), orientation="h",
+            marker_color=[ACCENT if (nv_chon and n == nv_chon) else mau[b_] for n, b_ in zip(g["Nhân viên"], g["Bưu Cục"])],
+            hovertemplate="%{y}<br>Đơn giá %{x:,.0f} đ/đơn<extra></extra>"))
+        fig.add_trace(go.Scatter(x=[tb_bc.get(b_) for b_ in g["Bưu Cục"]], y=g["Nhân viên"].map(esc), mode="markers",
+                                 name="TB bưu cục", marker=dict(symbol="line-ns", size=16, line=dict(width=2.5, color=TEXT)),
+                                 hovertemplate="TB bưu cục %{x:,.0f} đ/đơn<extra></extra>"))
+        # nhãn gom thành một cột bên phải (không bị vạch trung bình bưu cục cắt ngang)
+        x_nhan = float(g["Đơn giá/đơn"].max()) * 1.04
+        fig.add_trace(go.Scatter(x=[x_nhan] * len(g), y=g["Nhân viên"].map(esc), mode="text", hoverinfo="skip",
+                                 text=[f"<b>{fmt_money(v)}</b> · {fmt_int(sl)} đơn"
+                                       for v, sl in zip(g["Đơn giá/đơn"], g["Sản lượng"])],
+                                 textposition="middle right", textfont=dict(size=11, color=TEXT), cliponaxis=False))
+        fig.update_xaxes(title_text="Đơn giá TB / đơn (đ)", range=[0, float(g["Đơn giá/đơn"].max()) * 1.55 or 1])
+        fig.update_yaxes(automargin=True, tickfont=dict(size=11))
+        fig.update_layout(height=max(320, 26 * len(g) + 120), showlegend=False, margin=dict(l=10, r=40, t=70, b=50),
+                          title="Đơn giá TB / đơn (vạch đen: trung bình bưu cục) · nhãn: đơn giá · sản lượng")
+        plot_chart(fig, ky=ky, width="stretch")
+
+    if len(nv) and nv_chon:
+        st.caption(f"Biểu đồ tương quan và đơn giá hiện cả bưu cục để so {nv_chon} với đồng nghiệp.")
 
 
 _MEDALS = ("🥇", "🥈", "🥉")
@@ -2999,7 +3895,7 @@ def format_rank_notice(text: str) -> str:
 # ── Cảnh báo nhân sự ────────────────────────────────────────────────────
 HR_DEFAULTS = {"low": 70.0, "streak": 3, "drop": 10.0, "absent": 3, "ratio": 50}
 HR_QUIT_DAYS = 7     # không phát sinh đơn từ 7 ngày trở lên: coi như đã nghỉ việc, không hiển thị
-# Thi đua và Xếp hạng & gửi thông báo: không có đơn gán QUÁ 5 ngày (tính tới ngày cuối của kỳ đang xem,
+# Thi đua và Năng Suất Nhân viên (xếp hạng & gửi thông báo): không có đơn gán QUÁ 5 ngày (tính tới ngày cuối của kỳ đang xem,
 # theo sheet năng suất) thì coi như nghỉ việc / không làm, tự loại khỏi bảng xếp hạng.
 RANK_INACTIVE_DAYS = 5
 # Xếp hạng %GTC: chỉ xếp người có số đơn gán từ 50% số đơn gán của người đứng giữa (trung vị) trở lên.
@@ -3020,16 +3916,16 @@ def inactive_staff(daily: pd.DataFrame, ref=None) -> dict[str, str]:
     last = daily[daily["Gán"] > 0].groupby("MaNV")["Ngày"].max()
     names = daily.groupby("MaNV")["Nhân viên"].last()
     off = [ma for ma in names.index
-           if ma not in last.index or (ref - last[ma]).days > RANK_INACTIVE_DAYS]
+           if ma not in last.index or (ref - last[ma]).days >= RANK_INACTIVE_DAYS]
     return {ma: names[ma] for ma in off}
 
 
 def inactive_note(removed: list[str]) -> None:
     if removed:
-        with st.expander(f"Đã tự loại {len(removed)} nhân viên nghỉ việc hoặc không có đơn quá "
-                         f"{RANK_INACTIVE_DAYS} ngày"):
+        with st.expander(f"Đã tự loại {len(removed)} nhân viên nghỉ việc (từ {RANK_INACTIVE_DAYS} ngày liên tục "
+                         "không phát sinh lương)"):
             st.markdown("\n".join(f"- {esc(n)}" for n in sorted(removed)))
-HR_FLAG_COLORS = {"low": DANGER, "drop": ACCENT, "absent": "#6C757D", "gan": "#00B4D8"}
+HR_FLAG_COLORS = {"low": DANGER, "drop": ACCENT, "absent": "#6C757D", "gan": CAT[3]}
 
 
 @st.cache_data(show_spinner=False)
@@ -3134,8 +4030,8 @@ def hr_warnings(daily: pd.DataFrame, ref: pd.Timestamp, low: float = 70.0, strea
         if ma in per_staff.index and med and avg_gan is not None and avg_gan < med * ratio / 100:
             flags.append("gan")
             tags.append(f"Gán thấp {avg_gan / med * 100:.0f}%")
-            desc.append(f"gán TB {avg_gan:,.0f} đơn/ngày, bằng {avg_gan / med * 100:.0f}% "
-                        f"trung vị bưu cục ({med:,.0f})")
+            desc.append(f"gán TB {fmt_int(avg_gan)} đơn/ngày, bằng {avg_gan / med * 100:.0f}% "
+                        f"trung vị bưu cục ({fmt_int(med)})")
             score += 1
         if not flags:
             continue
@@ -3304,40 +4200,61 @@ YÊU CẦU — CHỈ GHI VIỆC NVXL PHẢI LÀM VÀ HẠN BÁO CÁO:
 
 # ── Chi tiết một nhân viên + hướng dẫn trao đổi 1:1 ─────────────────────
 def hr_staff_chart(daily: pd.DataFrame, ma: str, ref: pd.Timestamp, low: float, days: int = 30):
-    """Biểu đồ 30 ngày của một nhân viên: cột đơn gán, đơn GTC và đường %GTC.
-    Chỉ vẽ những ngày có đơn: ngày nghỉ / vắng không hiện trên trục (số ngày có đơn ghi ở ô bên trên)."""
+    """Biểu đồ 30 ngày của một nhân viên, ba hàng chung trục ngày: %GTC (có ngưỡng cảnh báo), lương ngày
+    (sheet Lương) và cột đơn gán / đơn GTC. Chỉ vẽ những ngày có đơn hoặc có lương: ngày nghỉ không hiện."""
     ref = pd.Timestamp(ref).normalize()
     a = ref - pd.Timedelta(days=days - 1)
     d = daily[(daily["MaNV"] == ma) & (daily["Ngày"] >= a) & (daily["Ngày"] <= ref)]
     d = d.groupby("Ngày", as_index=False)[["Gán", "GTC"]].sum()
-    d = d[(d["Gán"] > 0) | (d["GTC"] > 0)].sort_values("Ngày").reset_index(drop=True)
+    d = d[(d["Gán"] > 0) | (d["GTC"] > 0)]
+    luong = luong_ngay(ma, a, ref).dropna()
+    luong = luong[luong != 0]
+    d = (d.merge(luong.rename("Lương").rename_axis("Ngày").reset_index(), on="Ngày", how="outer")
+          .sort_values("Ngày").reset_index(drop=True))
     if d.empty:     # cả 30 ngày không có đơn: trả khung rỗng, nơi gọi tự báo
-        d = pd.DataFrame({"Ngày": [ref], "Gán": [0], "GTC": [0]})
+        d = pd.DataFrame({"Ngày": [ref], "Gán": [0], "GTC": [0], "Lương": [np.nan]})
+    d[["Gán", "GTC"]] = d[["Gán", "GTC"]].fillna(0)
     d["r"] = np.where(d["Gán"] > 0, d["GTC"] / d["Gán"].where(d["Gán"] > 0) * 100, np.nan)
-    fig = make_subplots(specs=[[{"secondary_y": True}]])
-    fig.add_trace(go.Bar(x=d["Ngày"], y=d["Gán"], name="Đơn gán", marker_color=PRIMARY_SOFT,
-                         marker_line_width=0, hoverinfo="x+y+name",
-                         text=point_labels(d["Gán"], num_label), textposition="outside",
-                         textfont=dict(color=MUTED, **LABEL_FONT), cliponaxis=False), secondary_y=False)
-    fig.add_trace(go.Bar(x=d["Ngày"], y=d["GTC"], name="Đơn GTC", marker_color=PRIMARY,
-                         marker_line_width=0, hoverinfo="x+y+name",
-                         text=point_labels(d["GTC"], num_label), textposition="inside", insidetextanchor="end",
-                         textangle=-90 if len(d) > 10 else 0,
-                         textfont=dict(color="#FFFFFF", **LABEL_FONT)), secondary_y=False)
-    fig.add_trace(go.Scatter(x=d["Ngày"], y=d["r"], name="% GTC", mode="lines+markers+text",
-                             connectgaps=False, line=dict(color=ACCENT, width=3), marker=dict(size=7),
-                             hoverinfo="x+y+name", text=point_labels(d["r"], pct_label, 12),
-                             textposition="top center", cliponaxis=False,
-                             textfont=dict(color=ACCENT, **LABEL_FONT)), secondary_y=True)
-    # Vẽ ngưỡng thành một đường có tên trong chú thích (add_hline kèm chữ bị lệch chỗ khi có hai trục).
-    fig.add_trace(go.Scatter(x=[d["Ngày"].iloc[0], d["Ngày"].iloc[-1]], y=[low, low], mode="lines",
-                             name=f"Ngưỡng cảnh báo {low:g}%", hoverinfo="skip",
-                             line=dict(color=DANGER, width=2, dash="dot")), secondary_y=True)
-    fig.update_layout(barmode="overlay", height=430, title=f"Đơn gán · GTC · %GTC — {days} ngày gần nhất")
-    fig.update_yaxes(title_text="Số đơn", secondary_y=False)
-    fig.update_yaxes(title_text="% GTC", secondary_y=True, showgrid=False)
-    band_axes(fig, d["Gán"].max())
-    fig.update_xaxes(tickformat="%d/%m")
+
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[0.36, 0.3, 0.34], vertical_spacing=0.06)
+    x = d["Ngày"]
+    # Hàng 1: %GTC + ngưỡng cảnh báo (trục phóng theo dữ liệu)
+    fig.add_trace(go.Scatter(x=x, y=d["r"], name="% GTC", mode="lines+markers+text", line=dict(color=PRIMARY, width=3),
+                             marker=dict(size=7, line=dict(width=1.5, color="#FFF")),
+                             text=key_labels(d["r"], pct_label, low, True), textposition="top center",
+                             textfont=dict(color=PRIMARY, **LABEL_FONT), cliponaxis=False,
+                             hovertemplate="%{x|%d/%m}<br>%GTC %{y:.2f}%<extra></extra>"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=[x.iloc[0], x.iloc[-1]], y=[low, low], mode="lines", hoverinfo="skip",
+                             name=f"Ngưỡng cảnh báo {low:g}%", line=KPI_LINE), row=1, col=1)
+    rng = zoom_range(list(d["r"]) + [low], True)
+    fig.update_yaxes(title_text="%GTC", ticksuffix="%", row=1, col=1, **({"range": rng} if rng else {}))
+    # Hàng 2: lương ngày (sheet Lương)
+    fig.add_trace(go.Scatter(x=x, y=d["Lương"], name="Lương ngày (đ)", mode="lines+markers+text",
+                             line=dict(color=SUCCESS, width=3), connectgaps=True,
+                             marker=dict(size=7, symbol="diamond", line=dict(width=1.5, color="#FFF")),
+                             text=key_labels(d["Lương"], lambda v: f"{v / 1000:,.0f}k".replace(",", ".")),
+                             textposition="top center",
+                             textfont=dict(color=SUCCESS, **LABEL_FONT), cliponaxis=False,
+                             hovertemplate="%{x|%d/%m}<br>Lương %{y:,.0f} đ<extra></extra>"), row=2, col=1)
+    rng_l = zoom_range(list(d["Lương"]), False)
+    fig.update_yaxes(title_text="Lương (nghìn đ)", row=2, col=1, **({"range": rng_l} if rng_l else {}))
+    if rng_l:
+        # vạch tròn số (bước 50k / 100k / 200k…) ghi kiểu "300k"
+        buoc = next((b for b in (50_000, 100_000, 200_000, 500_000, 1_000_000) if (rng_l[1] - rng_l[0]) / b <= 4),
+                    2_000_000)
+        tv = [v for v in np.arange(np.ceil(rng_l[0] / buoc) * buoc, rng_l[1], buoc)]
+        fig.update_yaxes(tickvals=tv, ticktext=[f"{v / 1000:,.0f}k".replace(",", ".") for v in tv], row=2, col=1)
+    # Hàng 3: đơn gán / đơn GTC, trục từ 0
+    nhieu = len(d) > 10
+    for name, y, color in (("Đơn gán", d["Gán"], COL_VOL), ("Đơn GTC", d["GTC"], PRIMARY)):
+        fig.add_trace(go.Bar(x=x, y=y, name=name, marker_color=color, marker_line_width=0,
+                             text=point_labels(y, num_label), textposition="outside", cliponaxis=False,
+                             textangle=-90 if nhieu else 0, textfont=dict(color=MUTED, **LABEL_FONT),
+                             hovertemplate="%{x|%d/%m}<br>" + name + " %{y:,.0f}<extra></extra>"), row=3, col=1)
+    bmax = float(np.nan_to_num(max(d["Gán"].max(), d["GTC"].max()))) or 1.0
+    fig.update_yaxes(title_text="Số đơn", row=3, col=1, range=[0, bmax * 1.35])
+    fig.update_layout(title=f"Đơn gán · GTC · %GTC · Lương — {days} ngày gần nhất", height=640,
+                      barmode="group", bargap=0.25)
     return fig, d
 
 
@@ -3392,7 +4309,7 @@ def hr_1on1_guide(r, low: float) -> str:
         so_lieu.append(f"%GTC 7 ngày gần nhất: {p7:.2f}%"
                        + (f" (7 ngày trước: {p_prev:.2f}%)" if p_prev is not None and pd.notna(p_prev) else ""))
     if r["Gán TB/ngày"] is not None and pd.notna(r["Gán TB/ngày"]):
-        so_lieu.append(f"Đơn gán bình quân: {r['Gán TB/ngày']:,.0f} đơn/ngày")
+        so_lieu.append(f"Đơn gán bình quân: {fmt_int(r['Gán TB/ngày'])} đơn/ngày")
     so_lieu.append(f"Ngày làm gần nhất: {pd.Timestamp(r['Ngày làm cuối']):%d/%m/%Y}")
     muc_tieu = ("Xác nhận ngày quay lại làm và giữ liên lạc mỗi ngày cho tới khi đi làm lại."
                 if flags == ["absent"] else
@@ -3620,6 +4537,10 @@ def notice_send_panel(p: str, ctx_sig: str, rewrite_label: str, bc: str, png_fn,
     st.caption(f"{len(clean_tele_text(msg_txt))} ký tự · "
                + ("dài hơn 1.024 ký tự nên sẽ gửi ảnh trước, thông báo thành tin nhắn riêng."
                   if dai else "gửi kèm làm lời chú thích dưới ảnh."))
+    if not _can_send():
+        st.caption("Chỉ Quản lý khu vực gửi được thông báo lên Telegram / GTalk. "
+                   "Bạn có thể chép nội dung ở trên để gửi.")
+        return
     # ── Chọn nơi gửi: Telegram và/hoặc một hay nhiều nhóm GTalk ─────────
     kenh_co = [k for k, on in (("Telegram", _tele_enabled()), ("GTalk", _gtalk_enabled())) if on]
     if GTALK_CFG_ERR:
@@ -3716,11 +4637,15 @@ def logo_uri() -> str:
 # ── Ghi nhớ đăng nhập (cookie ký HMAC) ──────────────────────────────────
 # Phiên Streamlit mất khi tải lại trang, mất mạng trên điện thoại, hoặc máy chủ Render ngủ / khởi động lại
 # → trước đây bị đá về màn đăng nhập. Nay lưu một mã đăng nhập đã ký vào cookie 7 ngày để tự vào lại.
-# Đổi mật khẩu (hoặc đặt biến AUTH_SECRET mới) là mọi mã cũ hết hiệu lực.
+# Đặt biến AUTH_SECRET mới trên Render là mọi mã cũ hết hiệu lực.
+# Chưa đặt AUTH_SECRET thì khóa ký lấy từ các khóa bí mật đang có trên máy chủ (token Telegram, GTalk, AI):
+# không suy ra được từ mã nguồn công khai như các hằng số ID mặc định.
 AUTH_COOKIE = "ghn_auth"
 AUTH_DAYS = 7
 _AUTH_SECRET = (os.environ.get("AUTH_SECRET", "").strip()
-                or hashlib.sha256(f"ghn|{ADMIN_ID}|{ADMIN_PASS}|{USER_PASS}".encode()).hexdigest())
+                or hashlib.sha256("|".join(["ghn", ADMIN_ID, ADMIN_PASS, USER_PASS] + [
+                    os.environ.get(k, "") for k in ("TELEGRAM_TOKEN", "GTALK_OA_TOKEN", "ANTHROPIC_API_KEY",
+                                                    "GEMINI_API_KEY")]).encode()).hexdigest())
 
 
 def _auth_sig(uid: str, exp: int) -> str:
@@ -3777,8 +4702,9 @@ def login_screen():
                 else:
                     st.error("ID không có quyền truy cập.")
 
-        with st.expander("📱 Cài dashboard lên điện thoại"):
-            st.markdown(APP_INSTALL_GUIDE)
+        if not IN_APP:
+            with st.expander("📱 Cài dashboard lên điện thoại"):
+                st.markdown(APP_INSTALL_GUIDE)
 
 
 if st.session_state.auth is None and not st.session_state.get("_logged_out"):
@@ -3802,6 +4728,23 @@ USER_BC = ACCOUNTS.get(AUTH["id"], {}).get("bc") if AUTH["role"] == ROLE_NVXL el
 # ═══════════════════════════════════════════════════════════════════════
 # 8. NẠP TOÀN BỘ DỮ LIỆU
 # ═══════════════════════════════════════════════════════════════════════
+def _weight_by_volume(frame: pd.DataFrame, vol: pd.DataFrame) -> pd.DataFrame:
+    """Gán Trọng Số của `frame` = Volume (Trọng Số của `vol`) cùng Ngày, cùng bưu cục."""
+    if frame is None or frame.empty or vol is None or vol.empty:
+        return frame
+    # dòng tổng mỗi sheet ghi một kiểu ("Tổng số", "Grand Total") -> cùng một khóa
+    key = lambda b: "__tong__" if is_total_row(b) else norm(b)   # noqa: E731
+    w = vol.assign(_k=vol["Bưu Cục"].map(key)).groupby(["Ngày", "_k"])["Trọng Số"].sum()
+    w = w[w > 0]
+    if w.empty:
+        return frame
+    ww = pd.Series([w.get((n, key(b)), np.nan) for n, b in zip(frame["Ngày"], frame["Bưu Cục"])],
+                   index=frame.index)
+    if ww.notna().sum() == 0:
+        return frame
+    return frame.assign(**{"Trọng Số": ww.fillna(float(ww.mean()))})
+
+
 @st.cache_resource
 def _frames_store() -> dict:
     return {"ver": None, "frames": {}}
@@ -3818,6 +4761,9 @@ def _build_frames() -> dict:
     M_LEAD = metric_frame("gtc_tong", [["leadtime"], ["lead time"]], is_pct=False)
     M_CA = metric_frame("sl_theo_ca", [["% gtc"], ["gtc"]], extra_dim=[["loai hang"], ["ca"]])
     M_TRA = metric_frame("tra_hang", [["% return"], ["return"], ["chuyen tra"], ["tra hang"], ["tra"]])
+    # Sheet trả hàng chỉ có tỷ lệ, không có số đơn -> gộp nhiều ngày/bưu cục theo Volume cùng ngày, cùng bưu cục
+    # của sheet GTC tổng (không lấy trung bình cộng các ngày). Dòng không khớp được dùng Volume trung bình.
+    M_TRA = _weight_by_volume(M_TRA, M_GTC)
     # %Đã Thu/Chuyển trả = đơn đã thu ÷ "Đơn chuyển thành công", nên trọng số phải là cột đó
     # (không phải "Đơn chuyển trả"), nếu không gộp nhiều ngày sẽ lệch.
     M_GTB = metric_frame("gtb_thu_tien",
@@ -3848,7 +4794,32 @@ def _build_frames() -> dict:
     return {"M_GTC": M_GTC, "M_GAN": M_GAN, "M_GAN_TTS": M_GAN_TTS, "M_LEAD": M_LEAD, "M_CA": M_CA, "M_TRA": M_TRA, "M_GTB": M_GTB, "M_TTS": M_TTS, "M_ODR": M_ODR, "M_OPR": M_OPR, "M_DT": M_DT, "DF_KPI": DF_KPI, "DF_KHM": DF_KHM, "DF_PHEU": DF_PHEU, "DF_LUONG": DF_LUONG, "DF_NSGTC": DF_NSGTC, "DF_NS_PREV": DF_NS_PREV, "DF_LUONG_NGAY": DF_LUONG_NGAY, "DF_TRUY_THU": DF_TRUY_THU}
 
 
-with st.spinner("Đang đồng bộ dữ liệu từ 12 Google Sheets..."):
+# Màn chờ khi vào trang: nền trắng phủ kín (che trang đăng nhập mờ phía sau), logo GHN ở giữa và thanh chạy,
+# không có chữ. Chỉ hiện ở lượt chạy đầu của phiên hoặc khi còn sheet chưa tải; bấm qua lại các mục thì không hiện
+# (số liệu đã có sẵn, hiện màn chờ chỉ gây nháy).
+_man_cho = st.empty()
+if not st.session_state.get("_da_vao") or any(k not in _SHEET_CACHE for k in SHEET_LINKS):
+    _logo_cho = (f"<img src='{logo_uri()}' alt='GiaoHangNhanh'>" if logo_uri()
+                 else "<div class='ghn-wait-text'>GHN</div>")
+    _man_cho.markdown(f"""<style>
+    .ghn-wait {{ position: fixed; inset: 0; z-index: 999999; background: #FFFFFF;
+                 display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 28px;
+                 animation: ghnHide .4s ease 25s forwards; }}
+    .ghn-wait img {{ width: min(72vw, 340px); height: auto; animation: ghnPulse 1.6s ease-in-out infinite; }}
+    .ghn-wait-text {{ font: 900 56px Montserrat, sans-serif; color: {PRIMARY}; }}
+    .ghn-wait-bar {{ width: min(48vw, 220px); height: 4px; border-radius: 4px; background: #EEF4F8; overflow: hidden; }}
+    .ghn-wait-bar::after {{ content: ""; display: block; width: 40%; height: 100%; border-radius: 4px;
+                            background: {ACCENT}; animation: ghnSlide 1.1s ease-in-out infinite; }}
+    @keyframes ghnSlide {{ 0% {{ transform: translateX(-100%); }} 100% {{ transform: translateX(250%); }} }}
+    @keyframes ghnPulse {{ 0%, 100% {{ opacity: 1; }} 50% {{ opacity: .72; }} }}
+    /* phòng trang lỗi giữa chừng: sau 25 giây màn chờ tự mờ, không kẹt màn hình trắng */
+    @keyframes ghnHide {{ to {{ opacity: 0; visibility: hidden; pointer-events: none; }} }}
+    [data-testid="stStatusWidget"] {{ display: none !important; }}
+    </style><div class="ghn-wait"><div>{_logo_cho}</div><div class="ghn-wait-bar"></div></div>""",
+                      unsafe_allow_html=True)
+st.session_state["_da_vao"] = True
+
+if True:      # (khối tải dữ liệu, giữ thụt lề cũ)
     prefetch_sheets()
     # Dựng lại các bảng số liệu chỉ khi sheet có bản mới (hoặc lỗi đọc đổi); nếu không thì dùng lại,
     # khỏi tốn CPU mỗi lần bấm. Bản sao nông để không lượt chạy nào sửa được bảng dùng chung.
@@ -3905,13 +4876,45 @@ st.session_state["dataframes"] = {
     "Lương nhân viên": DF_LUONG, "Lương theo ngày": DF_LUONG_NGAY, "Truy thu": DF_TRUY_THU, "Năng suất GTC": DF_NSGTC, "KPI": DF_KPI,
 }
 
-ALL_BC = bc_options(M_GTC, M_DT, DF_LUONG, DF_NSGTC) if not USER_BC else [USER_BC]
+# Danh sách bưu cục lấy từ số liệu vận hành và nhân sự. Không lấy từ sheet doanh thu: cột Vùng ở đó có "TTB"
+# (cấp vùng, không phải bưu cục) nên chọn vào thì mọi ô thành "—".
+_bc_vh = bc_options(M_GTC, DF_LUONG, DF_NSGTC)
+# màu cố định từng bưu cục theo danh sách ĐẦY ĐỦ (không theo quyền xem) để mọi người thấy cùng một màu
+BC_COLOR.clear()
+BC_COLOR.update({norm(b): CAT[i % 3] for i, b in enumerate(x for x in _bc_vh if x != "Tất cả")})
+ALL_BC = (_bc_vh if len(_bc_vh) > 1 else bc_options(M_GTC, M_DT, DF_LUONG, DF_NSGTC)) if not USER_BC else [USER_BC]
 
+
+
+def nghi_viec_luong(ref) -> dict[str, str] | None:
+    """Mã NV -> tên của người từ RANK_INACTIVE_DAYS ngày liên tục trở lên KHÔNG PHÁT SINH LƯƠNG tính tới `ref`
+    (sheet Lương theo ngày, Tổng lương > 0). Mốc tính = ngày cuối kỳ đang xem, nhưng không quá ngày mới nhất của
+    sheet Lương (sheet cập nhật chậm thì không coi cả bưu cục là nghỉ). Lương cuối 28/11, xem tới 03/12 -> 5 ngày
+    không lương (29/11–03/12) -> loại. None nếu sheet Lương không phủ tới mốc này (dùng cách cũ theo đơn gán)."""
+    L = DF_LUONG_NGAY
+    if L is None or L.empty or "Ngày" not in L.columns:
+        return None
+    c_nv, c_tong = pick_col(L, [["nhan vien"]]), pick_col(L, [["tong luong"]])
+    if not (c_nv and c_tong) or not L["Ngày"].notna().any():
+        return None
+    moc = min(pd.Timestamp(ref).normalize(), L["Ngày"].max())
+    if L["Ngày"].min() > moc - pd.Timedelta(days=RANK_INACTIVE_DAYS):
+        return None
+    d = L[L["Ngày"] <= moc]
+    d = pd.DataFrame({"MaNV": d[c_nv].map(staff_id), "Tên": d[c_nv].astype(str), "Ngày": d["Ngày"],
+                      "L": pd.to_numeric(_as_series(d[c_tong]), errors="coerce").fillna(0)})
+    d = d[d["MaNV"].astype(str).str.len() > 0]
+    last = d[d["L"] > 0].groupby("MaNV")["Ngày"].max()
+    names = d.sort_values("Ngày").groupby("MaNV")["Tên"].last().map(staff_label)
+    return {ma: names[ma] for ma in names.index
+            if ma not in last.index or (moc - last[ma]).days >= RANK_INACTIVE_DAYS}
 
 
 def nghi_viec(ref) -> dict[str, str]:
-    """Danh sách nghỉ việc / không làm tính tới ngày cuối của kỳ đang xem."""
-    return inactive_staff(hr_daily(DF_NSGTC), ref)
+    """Danh sách nghỉ việc / không làm tính tới ngày cuối của kỳ đang xem: từ 5 ngày liên tục không phát sinh lương.
+    Kỳ cũ hơn dữ liệu sheet Lương thì dùng cách cũ (không có đơn gán từ 5 ngày)."""
+    x = nghi_viec_luong(ref)
+    return x if x is not None else inactive_staff(hr_daily(DF_NSGTC), ref)
 
 def today_vn() -> pd.Timestamp:
     """Ngày hiện tại theo giờ Việt Nam (UTC+7), không phụ thuộc múi giờ máy chủ.
@@ -3926,8 +4929,11 @@ YESTERDAY_VN = TODAY_VN - timedelta(days=1)
 # Trước đây chỉ quét 3 khung nên nếu một sheet đọc sai ngày là cả dashboard lệch theo.
 _ALL_FRAMES = [M_GTC, M_CA, M_TRA, M_GTB, M_TTS, M_ODR, M_OPR, M_DT,
                DF_KHM, DF_PHEU, DF_LUONG, DF_NSGTC]
-_dates = [f["Ngày"].max() for f in _ALL_FRAMES
-          if f is not None and not f.empty and "Ngày" in f.columns and f["Ngày"].notna().any()]
+# Bỏ qua ngày tương lai (gõ nhầm năm/tháng) và sheet Khách hàng mới / Phễu: một dòng ghi trước
+# ngày số liệu vận hành sẽ làm mọi ô "Ngày" ở Tổng quan thành "—".
+_dates = [f.loc[f["Ngày"] <= TODAY_VN, "Ngày"].max() for f in _ALL_FRAMES
+          if f is not None and f is not DF_KHM and f is not DF_PHEU and not f.empty
+          and "Ngày" in f.columns and (f["Ngày"] <= TODAY_VN).any()]
 REF_DATE = max(_dates) if _dates else TODAY_VN
 # Ngày nhỏ nhất chỉ tính trên số liệu vận hành, lương: sheet Khách hàng mới / Phễu có vài dòng rất cũ
 # làm ô chọn ngày cho lùi về những ngày không có số vận hành nào.
@@ -3946,6 +4952,7 @@ DEFAULT_N1 = clamp(YESTERDAY_VN)
 # Mặc định 7 ngày gần nhất theo giờ Việt Nam: từ N-7 đến N-1.
 # Kẹp lại trong khoảng ngày thực có trong dữ liệu để st.date_input không báo lỗi.
 QUICK_OPTIONS = ["Ngày", "Tuần", "Tháng"]   # bộ lọc "Chọn nhanh" của tab Vận hành, Kinh doanh
+QUICK_NS = ["Kỳ lương", "Ngày", "Tuần", "Tháng"]   # Chọn nhanh của trang Năng suất & Lương (mặc định kỳ lương như cũ)
 DEFAULT_7D_END = clamp(YESTERDAY_VN)
 DEFAULT_7D_START = clamp(YESTERDAY_VN - timedelta(days=6))
 if DEFAULT_7D_START > DEFAULT_7D_END:
@@ -3958,11 +4965,28 @@ SHEET_LABELS = {
     "opr_tts": "OPR TikTok",
     "kpi": "KPI", "kpi_cty": "KPI công ty", "doanh_thu": "Doanh thu", "kh_moi": "Khách hàng mới",
     "pheu_kh": "Phễu khách hàng", "ns_luong": "Lương nhân viên", "ns_gtc": "Năng suất GTC",
-    "luong": "Lương theo ngày", "truy_thu": "Truy thu",
+    "luong": "Lương theo ngày", "truy_thu": "Truy thu", "ns_ca": "Năng suất nhân viên theo ca",
 }
 
 
+_KPI_MEMO: dict = {}
+
+
 def kpi_target(keys, fallback: float, exclude=(), bc="Tất cả", when=None) -> float:
+    """Như _kpi_target_tinh nhưng nhớ kết quả: mốc KPI chỉ phụ thuộc chỉ số, bưu cục và THÁNG xem, mà hàm được gọi
+    cho từng dòng số liệu ở vài biểu đồ / cảnh báo (trước đây chiếm hơn nửa thời gian mỗi lần trang chạy lại).
+    Bộ nhớ tự xóa khi sheet KPI có bản mới."""
+    w = pd.to_datetime(when if when is not None else REF_DATE)
+    k = (id(DF_KPI), repr(keys), float(fallback), tuple(exclude), str(bc), w.year, w.month)
+    if _KPI_MEMO.get("_df") != id(DF_KPI):
+        _KPI_MEMO.clear()
+        _KPI_MEMO["_df"] = id(DF_KPI)
+    if k not in _KPI_MEMO:
+        _KPI_MEMO[k] = _kpi_target_tinh(keys, fallback, exclude, bc, when)
+    return _KPI_MEMO[k]
+
+
+def _kpi_target_tinh(keys, fallback: float, exclude=(), bc="Tất cả", when=None) -> float:
     """Đọc mốc KPI từ sheet KPI (Tháng | Bưu cục | %GTC Tổng | %GTC TTS | %Trả hàng | Doanh thu).
     Lấy mốc của THÁNG ĐANG XEM (`when` = ngày cuối của bộ lọc), không phải tháng mới nhất: xem tháng 10
     thì phải so với mốc tháng 10. Tháng đó chưa có dòng nào thì dùng tháng gần nhất trước nó.
@@ -3970,6 +4994,13 @@ def kpi_target(keys, fallback: float, exclude=(), bc="Tất cả", when=None) ->
     if DF_KPI.empty:
         return float(fallback)
     df = DF_KPI
+    # Sheet có cột "Năm" thì lọc đúng năm trước (tránh lẫn mốc tháng 11/2026 với 11/2027).
+    ycol = pick_col(df, [["nam"]], exclude=["thang"])
+    if ycol is not None:
+        years = pd.to_numeric(df[ycol], errors="coerce")
+        y_want = pd.to_datetime(when if when is not None else REF_DATE).year
+        if (years == y_want).any():
+            df = df[years == y_want]
     mcol = pick_col(df, [["thang"]])
     if mcol is not None:
         months = pd.to_numeric(df[mcol], errors="coerce")
@@ -3995,7 +5026,10 @@ def kpi_target(keys, fallback: float, exclude=(), bc="Tất cả", when=None) ->
 _logo_html = (f'<div class="ghn-logo-plate"><img src="{logo_uri()}" alt="GiaoHangNhanh"></div>'
               if logo_uri() else "")
 # Giờ đồng bộ theo giờ Việt Nam (máy chủ Render chạy UTC nên datetime.now() lệch 7 tiếng).
-_sync_vn = pd.Timestamp.now("UTC") + timedelta(hours=7)
+# Lấy giờ tải sheet CŨ NHẤT đang dùng (không phải giờ vẽ trang): số liệu trên màn hình mới tới mức đó.
+_t_tai = [v[0] for v in list(_SHEET_CACHE.values()) if isinstance(v, tuple) and v]
+_sync_vn = (pd.Timestamp(min(_t_tai), unit="s", tz="UTC") if _t_tai else pd.Timestamp.now("UTC")) \
+    .tz_localize(None) + timedelta(hours=7)
 _stale = (TODAY_VN - REF_DATE).days >= 2
 st.markdown(f"""
 <div class="ghn-banner">
@@ -4016,13 +5050,14 @@ st.markdown(f"""
 NAV_PAGES = [
     ("tong_quan", "Tổng quan", ":material/dashboard:"),
     ("van_hanh", "Vận hành", ":material/local_shipping:"),
-    ("van_hanh_event", "Vận hành Event", ":material/local_fire_department:"),
+    ("van_hanh_event", "Capacity & Dự báo nhân sự", ":material/local_fire_department:"),
     ("kinh_doanh", "Kinh doanh", ":material/payments:"),
     ("kpi", "Tiến độ KPI", ":material/speed:"),
     ("nang_suat", "Năng suất & Lương", ":material/badge:"),
     ("canh_bao_ns", "Cảnh báo nhân sự", ":material/notification_important:"),
     ("thi_dua", "Thi đua", ":material/emoji_events:"),
     ("truy_thu", "Truy thu", ":material/receipt_long:"),
+    ("kiem_soat_hang", "Kiểm soát hàng", ":material/inventory_2:"),
     ("ai", "AI cố vấn", ":material/smart_toy:"),
 ]
 if USER_BC:   # số liệu kinh doanh là của cả vùng, không tách theo bưu cục
@@ -4050,17 +5085,18 @@ with st.sidebar:
     else:
         st.caption(f"Vai trò: {AUTH['role']}")
     st.divider()
-    if st.button("Làm mới dữ liệu", width="stretch"):
+    if st.button("Làm mới dữ liệu", width="stretch", key="sb_refresh"):
         st.cache_data.clear()
         clear_sheet_cache()
         st.rerun()
-    if st.button("Đăng xuất", width="stretch"):
+    if st.button("Đăng xuất", width="stretch", key="sb_logout"):
         st.session_state.auth = None
         st.session_state["_logged_out"] = True        # không tự đăng nhập lại bằng cookie trong phiên này
         st.session_state["_clear_auth_cookie"] = True
         st.rerun()
-    with st.expander("📱 Cài lên điện thoại"):
-        st.markdown(APP_INSTALL_GUIDE)
+    if not IN_APP:
+        with st.expander("📱 Cài lên điện thoại"):
+            st.markdown(APP_INSTALL_GUIDE)
     if APP_VERSION:
         st.caption(f"Phiên bản: {APP_VERSION}")
     cau_hinh_loi = _kiem_tra_nguon()
@@ -4141,10 +5177,13 @@ if PAGE == "tong_quan":
         _sub_tab1 = st.tabs(['Tổng hợp', 'Bưu cục diện đỏ', 'Diễn biến 30 ngày', 'Nhận định AI'],
                             key="tabs_ov")
         with _sub_tab1[0]:
-            section(f"Chỉ số nổi bật ngày {REF_DATE:%d/%m/%Y} (N-1)")
+            # Hai khối có key: trên điện thoại khối Cảnh báo được đẩy lên trước khối ô số (CSS order).
+            box_cards, box_alerts = st.container(key="ov_cards"), st.container(key="ov_alerts")
+            with box_cards:
+                section(f"Chỉ số nổi bật ngày {REF_DATE:%d/%m/%Y} (N-1)")
             # Bấm vào ô nào thì sang đúng trang/tab chi tiết của chỉ số đó, giữ bưu cục đang xem.
             o_bc = bc_ov
-            def ov_card(title, p, fmt, unit, hib=True, sub="", accent=False, key="n", spark=None):
+            def ov_card(title, p, fmt, unit, hib=True, sub="", accent=False, key="n", spark=None, target=None):
                 """Ô chỉ số Tổng quan; kỳ không có dòng dữ liệu thì ghi "—", không ghi 0.
                 Mỗi ô ghi rõ ngày của con số và kỳ được so sánh."""
                 ky = period_ky(REF_DATE, key)
@@ -4152,126 +5191,137 @@ if PAGE == "tong_quan":
                     return metric_card(title, NO_DATA, None, unit, hib, False, sub="chưa có số liệu", ky=ky,
                                        spark=spark)
                 return metric_card(title, fmt(p[key]), p[key] - p[f"{key}1"], unit, hib, p[f"has_{key}1"],
-                                   sub=sub, accent=accent, ky=ky, spark=spark)
+                                   sub=sub, accent=accent, ky=ky, spark=spark, target=target or None,
+                                   actual=p[key])
 
             pct = lambda v: f"{v:,.2f}%"   # noqa: E731
-            # Doanh thu chỉ có ở cấp vùng; xem một bưu cục (hoặc tài khoản NVXL) thì thay bằng %Gán.
-            if not g_dt.empty:
-                card4 = ("dt", ov_card("Doanh thu tháng (VNĐ)", p_dt, fmt_money, "đ", key="m",
-                                       spark=spark_of(g_dt, REF_DATE, "sum")), "kinh_doanh", "Doanh thu")
-            else:
-                card4 = ("gan", ov_card("%Gán", get_period_data(scope(M_GAN, bc_ov), REF_DATE), pct, "%",
-                                        spark=spark_of(scope(M_GAN, bc_ov), REF_DATE)),
-                         "van_hanh", "GTC tổng")
-            cards = [
+            # %Gán luôn có (cả khi xem "Tất cả"); Doanh thu chỉ có ở cấp vùng nên chỉ hiện khi sheet có số.
+            card_gan = ("gan", ov_card("%Gán", get_period_data(scope(M_GAN, bc_ov), REF_DATE), pct, "%",
+                                       spark=spark_of(scope(M_GAN, bc_ov), REF_DATE)),
+                        "van_hanh", "GTC tổng")
+            card_dt = (("dt", ov_card("Doanh thu tháng (VNĐ)", p_dt, fmt_money, "đ", key="m",
+                                      spark=spark_period(g_dt, REF_DATE, "sum", "M")), "kinh_doanh", "Doanh thu")
+                       if not g_dt.empty else None)
+            cards = [card_gan] + ([card_dt] if card_dt else []) + [
                 ("vol", ov_card("Sản lượng (đơn)", p_vol, fmt_int, "đơn", accent=True,
                                 spark=spark_of(vol_frame, REF_DATE, "sum")),
                  "van_hanh", "GTC tổng"),
-                ("gtc", ov_card("%GTC tổng", p_gtc, pct, "%", spark=spark_of(g_gtc, REF_DATE)), "van_hanh", "GTC tổng"),
-                ("tts", ov_card("%GTC TikTok", p_tts, pct, "%", spark=spark_of(g_tts, REF_DATE)), "van_hanh", "TikTok Shop"),
-                card4,
-                ("odr", ov_card("ODR TikTok", p_odr, pct, "%", sub=f"· KPI {t_odr_ov:g}%",
-                                        spark=spark_of(g_odr, REF_DATE)), "van_hanh", "TikTok Shop"),
-                ("opr", ov_card("OPR TikTok", p_opr, pct, "%", sub=f"· KPI {t_opr_ov:g}%",
-                                        spark=spark_of(g_opr, REF_DATE)), "van_hanh", "TikTok Shop"),
+                ("gtc", ov_card("%GTC tổng", p_gtc, pct, "%", spark=spark_of(g_gtc, REF_DATE), target=t_gtc_ov), "van_hanh", "GTC tổng"),
+                ("tts", ov_card("%GTC TikTok", p_tts, pct, "%", spark=spark_of(g_tts, REF_DATE), target=t_tts_ov), "van_hanh", "TikTok Shop"),
+                ("odr", ov_card("ODR TikTok", p_odr, pct, "%", spark=spark_of(g_odr, REF_DATE), target=t_odr_ov), "van_hanh", "TikTok Shop"),
+                ("opr", ov_card("OPR TikTok", p_opr, pct, "%", spark=spark_of(g_opr, REF_DATE), target=t_opr_ov), "van_hanh", "TikTok Shop"),
                 # Trả hàng: càng thấp càng tốt nên tăng là xấu (đỏ)
-                ("tra", ov_card("Tỷ lệ trả hàng", p_tra, pct, "%", False, sub=f"· KPI tối đa {t_tra_ov:g}%",
-                                spark=spark_of(g_tra, REF_DATE)),
+                ("tra", ov_card("Tỷ lệ trả hàng", p_tra, pct, "%", False, spark=spark_of(g_tra, REF_DATE), target=t_tra_ov),
                  "van_hanh", "Trả hàng & GTB"),
-                ("gtb", ov_card("GTB - Thu tiền", p_gtb, pct, "%", sub=f"· KPI {t_gtb_ov:g}%" if t_gtb_ov else "",
-                                spark=spark_of(g_gtb, REF_DATE)),
+                ("gtb", ov_card("GTB - Thu tiền", p_gtb, pct, "%", spark=spark_of(g_gtb, REF_DATE), target=t_gtb_ov),
                  "van_hanh", "Trả hàng & GTB"),
             ]
-            for row in (cards[:4], cards[4:]):
-                for col, (k, html, page, tab) in zip(st.columns(4), row):
-                    with col:
-                        link_box(html, f"ov_{k}", page, tab, o_bc)
+            # Gom ô theo nhóm có tiêu đề nhỏ, thứ tự CỐ ĐỊNH: Sản lượng → %Gán → %GTC → các chỉ số khác.
+            # Nhóm 5 ô xếp 5 cột, còn lại 4 cột/hàng và tự xuống hàng (trước đây ô thứ 5 bị bỏ mất).
+            nhom = [("Vận hành", ("vol", "gan", "gtc", "tra", "gtb")), ("TikTok Shop", ("tts", "odr", "opr")),
+                    ("Kinh doanh", ("dt",))]
+            by_key = {c[0]: c for c in cards}
+            with box_cards:
+                for ten_nhom, keys in nhom:
+                    ds = [by_key[k] for k in keys if k in by_key]
+                    if not ds:
+                        continue
+                    st.markdown(f"<div class='card-group'>{esc(ten_nhom)}</div>", unsafe_allow_html=True)
+                    n_cot = 5 if len(ds) == 5 else 4        # 5 ô vận hành nằm gọn một hàng
+                    for i in range(0, len(ds), n_cot):
+                        for col, (k, html, page, tab) in zip(st.columns(n_cot), ds[i:i + n_cot]):
+                            with col:
+                                link_box(html, f"ov_{k}", page, tab, o_bc)
 
-            section("Cảnh báo — chỉ số chưa đạt KPI")
-            # Chỉ số nào ngày đó không có dòng dữ liệu (vd. bưu cục không có đơn OPR) thì không xét,
-            # tránh báo "0% — CẦN XỬ LÝ" sai.
-            checks = [c for c, has in (
-                (("GTC tổng", p_gtc["n"], t_gtc_ov, True, "tỷ lệ giao thành công toàn khu vực"), p_gtc["has_n"]),
-                (("GTC TikTok", p_tts["n"], t_tts_ov, True, "đơn sàn TikTok Shop"), p_tts["has_n"]),
-                (("ODR TikTok", p_odr["n"], t_odr_ov, True, "cam kết đúng hạn với sàn, thấp là bị phạt"), p_odr["has_n"]),
-                (("OPR TikTok", p_opr["n"], t_opr_ov, True, "lấy hàng đúng hạn với sàn"), p_opr["has_n"]),
-                (("Tỷ lệ trả hàng", p_tra["n"], t_tra_ov, False, "đơn quay đầu về kho"), p_tra["has_n"]),
-            ) if has]
-            # Mỗi chỉ số: khung số liệu theo bưu cục và cách đọc mốc KPI riêng của từng bưu cục,
-            # để cảnh báo ghi rõ bưu cục nào kéo chỉ số chung xuống.
-            nguon_bc = {
-                "GTC tổng": (M_GTC, lambda b: kpi_target([["kpi", "gtc"], ["% gtc"], ["gtc"]], 70.0,
-                                                         exclude=["tts", "tiktok"], bc=b)),
-                "GTC TikTok": (M_TTS, lambda b: kpi_target([["gtc tts"], ["tts"], ["tiktok"]], 80.0, bc=b)),
-                "ODR TikTok": (M_ODR, lambda b: kpi_target([["odr"]], 98.0, bc=b)),
-                "OPR TikTok": (M_OPR, lambda b: kpi_target([["opr"]], 100.0, bc=b)),
-                "Tỷ lệ trả hàng": (M_TRA, lambda b: kpi_target([["tra hang"], ["tra"]], 5.0, bc=b)),
-            }
+            with box_alerts:
+                section("Cảnh báo — chỉ số chưa đạt KPI")
+                # Chỉ số nào ngày đó không có dòng dữ liệu (vd. bưu cục không có đơn OPR) thì không xét,
+                # tránh báo "0% — CẦN XỬ LÝ" sai.
+                checks = [c for c, has in (
+                    (("GTC tổng", p_gtc["n"], t_gtc_ov, True, "tỷ lệ giao thành công toàn khu vực"), p_gtc["has_n"]),
+                    (("GTC TikTok", p_tts["n"], t_tts_ov, True, "đơn sàn TikTok Shop"), p_tts["has_n"]),
+                    (("ODR TikTok", p_odr["n"], t_odr_ov, True, "cam kết đúng hạn với sàn, thấp là bị phạt"), p_odr["has_n"]),
+                    (("OPR TikTok", p_opr["n"], t_opr_ov, True, "lấy hàng đúng hạn với sàn"), p_opr["has_n"]),
+                    (("Tỷ lệ trả hàng", p_tra["n"], t_tra_ov, False, "đơn quay đầu về kho"), p_tra["has_n"]),
+                ) if has]
+                # Mỗi chỉ số: khung số liệu theo bưu cục và cách đọc mốc KPI riêng của từng bưu cục,
+                # để cảnh báo ghi rõ bưu cục nào kéo chỉ số chung xuống.
+                nguon_bc = {
+                    "GTC tổng": (M_GTC, lambda b: kpi_target([["kpi", "gtc"], ["% gtc"], ["gtc"]], 70.0,
+                                                             exclude=["tts", "tiktok"], bc=b)),
+                    "GTC TikTok": (M_TTS, lambda b: kpi_target([["gtc tts"], ["tts"], ["tiktok"]], 80.0, bc=b)),
+                    "ODR TikTok": (M_ODR, lambda b: kpi_target([["odr"]], 98.0, bc=b)),
+                    "OPR TikTok": (M_OPR, lambda b: kpi_target([["opr"]], 100.0, bc=b)),
+                    "Tỷ lệ trả hàng": (M_TRA, lambda b: kpi_target([["tra hang"], ["tra"]], 5.0, bc=b)),
+                }
 
-            def bc_note(name: str, hib: bool) -> str:
-                """Câu ghi rõ bưu cục kém nhất của chỉ số `name` (chỉ khi xem 'Tất cả')."""
-                if bc_ov != "Tất cả" or name not in nguon_bc:
-                    return ""
-                frame, tgt = nguon_bc[name]
-                ds = bc_keo_xuong(frame, REF_DATE, hib, tgt)
-                if not ds:
-                    return ""
-                # Chỉ ghi bưu cục có tỷ lệ kém nhất (thấp nhất; riêng trả hàng là cao nhất).
-                x = min(ds, key=lambda z: z["v"]) if hib else max(ds, key=lambda z: z["v"])
-                txt = f" Bưu cục {'thấp nhất' if hib else 'cao nhất'}: <b>{esc(x['bc'])}</b> ({x['v']:,.2f}%)."
-                return txt
-            tab_of = {"GTC tổng": "GTC tổng", "GTC TikTok": "TikTok Shop", "ODR TikTok": "TikTok Shop",
-                      "OPR TikTok": "TikTok Shop", "Tỷ lệ trả hàng": "Trả hàng & GTB"}
-            issues = []
-            for name, actual, target, hib, why in checks:
-                if not target:
-                    continue
-                gap = (actual - target) if hib else (target - actual)
-                if gap < 0:
-                    issues.append((abs(gap) / target, name, actual, target, gap, why, hib))
-            issues.sort(reverse=True)
+                def bc_note(name: str, hib: bool) -> str:
+                    """Câu ghi rõ bưu cục kém nhất của chỉ số `name` (chỉ khi xem 'Tất cả')."""
+                    if bc_ov != "Tất cả" or name not in nguon_bc:
+                        return ""
+                    frame, tgt = nguon_bc[name]
+                    ds = bc_keo_xuong(frame, REF_DATE, hib, tgt)
+                    if not ds:
+                        return ""
+                    # Chỉ ghi bưu cục có tỷ lệ kém nhất (thấp nhất; riêng trả hàng là cao nhất).
+                    x = min(ds, key=lambda z: z["v"]) if hib else max(ds, key=lambda z: z["v"])
+                    txt = f" Bưu cục {'thấp nhất' if hib else 'cao nhất'}: <b>{esc(x['bc'])}</b> ({x['v']:,.2f}%)."
+                    return txt
+                tab_of = {"GTC tổng": "GTC tổng", "GTC TikTok": "TikTok Shop", "ODR TikTok": "TikTok Shop",
+                          "OPR TikTok": "TikTok Shop", "Tỷ lệ trả hàng": "Trả hàng & GTB"}
+                issues = []
+                for name, actual, target, hib, why in checks:
+                    if not target:
+                        continue
+                    gap = (actual - target) if hib else (target - actual)
+                    if gap < 0:
+                        issues.append((abs(gap) / target, name, actual, target, gap, why, hib))
+                issues.sort(reverse=True)
 
-            if issues:
-                for sev, name, actual, target, gap, why, hib in issues:
-                    tag = "tag-danger" if sev > 0.05 else "tag-warn"
-                    label = "CẦN XỬ LÝ" if sev > 0.05 else "THEO DÕI"
-                    cls = "danger" if sev > 0.05 else ""
-                    link_box(
-                        f"<div class='ghn-alert {cls}'><span class='a-tag {tag}'>{label}</span>"
-                        f"<b>{esc(name)}</b> <b>{actual:,.2f}%</b> · KPI {'' if hib else 'tối đa '}{target:,.2f}% · "
-                        f"lệch <b>{abs(gap):,.2f}%</b>.{bc_note(name, hib)}</div>",
-                        f"ovw_{norm(name).replace(' ', '_')}", "van_hanh", tab_of.get(name), o_bc)
-            else:
-                st.markdown(
-                    "<div class='ghn-alert ok'><span class='a-tag tag-ok'>ĐẠT KPI</span>"
-                    "Mọi chỉ số đạt KPI.</div>",
-                    unsafe_allow_html=True)
+                if issues:
+                    for sev, name, actual, target, gap, why, hib in issues:
+                        tag = "tag-danger" if sev > 0.05 else "tag-warn"
+                        label = "CẦN XỬ LÝ" if sev > 0.05 else "THEO DÕI"
+                        cls = "danger" if sev > 0.05 else ""
+                        link_box(
+                            f"<div class='ghn-alert {cls}'><span class='a-tag {tag}'>{label}</span>"
+                            f"<b>{esc(name)}</b> <b>{actual:,.2f}%</b> · KPI vận hành {'' if hib else 'tối đa '}{target:,.2f}% · "
+                            f"lệch <b>{abs(gap):,.2f}%</b>.{bc_note(name, hib)}</div>",
+                            f"ovw_{norm(name).replace(' ', '_')}", "van_hanh", tab_of.get(name), o_bc)
+                else:
+                    st.markdown(
+                        "<div class='ghn-alert ok'><span class='a-tag tag-ok'>ĐẠT KPI</span>"
+                        "Mọi chỉ số đạt KPI.</div>",
+                        unsafe_allow_html=True)
 
-            # Tóm tắt cảnh báo nhân sự (chi tiết ở tab riêng), dùng ngưỡng đang chỉnh bên tab đó
-            hr_day_ov = hr_daily(DF_NSGTC)
-            hr_ov = pd.DataFrame()
-            if bc_ov != "Tất cả" and not hr_day_ov.empty:
-                hr_day_ov = hr_day_ov[hr_day_ov["Bưu cục"].map(norm) == norm(bc_ov)]
-            if not hr_day_ov.empty:
-                ss = st.session_state
-                hr_ov = hr_warnings(hr_day_ov, hr_day_ov["Ngày"].max(),
-                                    ss.get("hr_low", HR_DEFAULTS["low"]), int(ss.get("hr_streak", HR_DEFAULTS["streak"])),
-                                    ss.get("hr_drop", HR_DEFAULTS["drop"]), int(ss.get("hr_absent", HR_DEFAULTS["absent"])),
-                                    ss.get("hr_ratio", HR_DEFAULTS["ratio"]))
-                if not hr_ov.empty:
-                    n_cao_ov = int((hr_ov["Mức"] == "Cao").sum())
-                    # Bấm vào dòng này để sang trang Cảnh báo nhân sự (không cần câu hướng dẫn).
-                    link_box(
-                        f"<div class='ghn-alert {'danger' if n_cao_ov else ''}'>"
-                        f"<span class='a-tag {'tag-danger' if n_cao_ov else 'tag-warn'}'>NHÂN SỰ</span>"
-                        f"<b>{len(hr_ov)}</b> nhân viên cần chú ý"
-                        + (f" (<b>{n_cao_ov}</b> mức Cao)" if n_cao_ov else "") + ":"
-                        + "".join(f"<br>• <b>{esc(str(r['Nhân viên']).split(' · ')[-1])}</b>"
-                                  f"{' (' + esc(str(r['Bưu cục']).replace('(QBI) ', '')) + ')' if bc_ov == 'Tất cả' else ''}"
-                                  f": {esc(str(r['_tags']).replace('|', ', '))}"
-                                  for _, r in hr_ov.head(8).iterrows())
-                        + (f"<br>… và {len(hr_ov) - 8} người khác." if len(hr_ov) > 8 else "") + "</div>",
-                        "ovw_nhan_su", "canh_bao_ns", None, o_bc)
+                # NV quá tải ngày mai: điền ở cuối file vì cần hàm dự báo nhân sự khai báo phía sau.
+                _canh_bao_them = st.container()
+
+                # Tóm tắt cảnh báo nhân sự (chi tiết ở tab riêng), dùng ngưỡng đang chỉnh bên tab đó
+                hr_day_ov = hr_daily(DF_NSGTC)
+                hr_ov = pd.DataFrame()
+                if bc_ov != "Tất cả" and not hr_day_ov.empty:
+                    hr_day_ov = hr_day_ov[hr_day_ov["Bưu cục"].map(norm) == norm(bc_ov)]
+                if not hr_day_ov.empty:
+                    ss = st.session_state
+                    hr_ov = hr_warnings(hr_day_ov, hr_day_ov["Ngày"].max(),
+                                        ss.get("hr_low", HR_DEFAULTS["low"]), int(ss.get("hr_streak", HR_DEFAULTS["streak"])),
+                                        ss.get("hr_drop", HR_DEFAULTS["drop"]), int(ss.get("hr_absent", HR_DEFAULTS["absent"])),
+                                        ss.get("hr_ratio", HR_DEFAULTS["ratio"]))
+                    if not hr_ov.empty:
+                        n_cao_ov = int((hr_ov["Mức"] == "Cao").sum())
+                        # Bấm vào dòng này để sang trang Cảnh báo nhân sự (không cần câu hướng dẫn).
+                        link_box(
+                            f"<div class='ghn-alert {'danger' if n_cao_ov else ''}'>"
+                            f"<span class='a-tag {'tag-danger' if n_cao_ov else 'tag-warn'}'>NHÂN SỰ</span>"
+                            f"<b>{len(hr_ov)}</b> nhân viên cần chú ý"
+                            + (f" (<b>{n_cao_ov}</b> mức Cao)" if n_cao_ov else "") + ":"
+                            + "".join(f"<br>• <b>{esc(str(r['Nhân viên']).split(' · ')[-1])}</b>"
+                                      f"{' (' + esc(str(r['Bưu cục']).replace('(QBI) ', '')) + ')' if bc_ov == 'Tất cả' else ''}"
+                                      f": {esc(str(r['_tags']).replace('|', ', '))}"
+                                      for _, r in hr_ov.head(8).iterrows())
+                            + (f"<br>… và {len(hr_ov) - 8} người khác." if len(hr_ov) > 8 else "") + "</div>",
+                            "ovw_nhan_su", "canh_bao_ns", None, o_bc)
 
         with _sub_tab1[1]:
             # ── Cảnh báo bưu cục %GTC thấp liên tục ────────────────────────────
@@ -4292,6 +5342,18 @@ if PAGE == "tong_quan":
                     "<div class='ghn-alert ok'><span class='a-tag tag-ok'>ỔN ĐỊNH</span>"
                     f"Không có bưu cục nào dưới KPI %GTC từ {int(bcw_days)} ngày liên tiếp.</div>",
                     unsafe_allow_html=True)
+                # Vẫn cho thấy bưu cục nào đang tiến gần ngưỡng: số ngày liên tiếp dưới KPI hiện tại / ngưỡng.
+                gan_nguong = bc_warnings(gtc_day, gan_day, targets_bc, 1)
+                hang = []
+                for b_ in sorted(gtc_day["Bưu Cục"].unique()):
+                    x_ = gtc_day[gtc_day["Bưu Cục"] == b_].sort_values("Ngày")
+                    r_ = gan_nguong[gan_nguong["Bưu cục"] == b_]
+                    run_ = int(r_["Số ngày liên tiếp dưới KPI"].iloc[0]) if not r_.empty else 0
+                    hang.append([esc(b_), f"{float(x_['Giá Trị'].iloc[-1]):.2f}%",
+                                 f"{kpi_txt(targets_bc.get(b_, 70.0))}%",
+                                 f"<span class='{'down' if run_ else 'up'}'>{run_}/{int(bcw_days)} ngày</span>"])
+                st.markdown(html_table(["Bưu cục", "%GTC ngày cuối", "KPI", "Dưới KPI liên tiếp"], hang),
+                            unsafe_allow_html=True)
             else:
                 n_cao_bc = int((bw["Mức"] == "Cao").sum())
                 st.markdown(
@@ -4328,7 +5390,7 @@ if PAGE == "tong_quan":
                     vp = float(d_bc[(d_bc["Ngày"] <= last_bc - timedelta(days=7))
                                     & (d_bc["Ngày"] > last_bc - timedelta(days=14))]["Trọng Số"].sum())
                     if vp > 0:
-                        extra_bc["vol"] = (f"sản lượng 7 ngày {v7:,.0f} đơn, "
+                        extra_bc["vol"] = (f"sản lượng 7 ngày {fmt_int(v7)} đơn, "
                                            f"{'tăng' if v7 >= vp else 'giảm'} {abs(v7 / vp - 1) * 100:.0f}% so với 7 ngày trước")
                         extra_bc["vol_up"] = v7 > vp * 1.1
                     ca7 = sl(scope(M_CA, ten_bc), last_bc - timedelta(days=6), last_bc)
@@ -4354,8 +5416,8 @@ if PAGE == "tong_quan":
                     co7, cop = p7b is not None and pd.notna(p7b), ppb is not None and pd.notna(ppb)
                     with b1:
                         st.markdown(metric_card("%GTC ngày cuối", f"{r_bc['%GTC ngày cuối']:.2f}%",
-                                                r_bc["%GTC ngày cuối"] - tgt_bc, "%", True, True,
-                                                sub=f"so với KPI {tgt_bc:g}%", ky=fmt_ky(last_bc, last_bc),
+                                                None, "%", True, True, target=tgt_bc, actual=r_bc["%GTC ngày cuối"],
+                                                ky=fmt_ky(last_bc, last_bc),
                                                 spark=spark_of(scope(M_GTC, ten_bc), last_bc)),
                                     unsafe_allow_html=True)
                     with b2:
@@ -4386,7 +5448,7 @@ if PAGE == "tong_quan":
                         g_d, gan_d = daily(g_bc).tail(14), daily(gan_bc)
                         gan_map = dict(zip(gan_d["Ngày"], gan_d["Giá Trị"]))
                         ngay_txt = "\n".join(
-                            f"  {x['Ngày']:%d/%m}: {x['Trọng Số']:,.0f} / {x['Giá Trị']:.1f}% / "
+                            f"  {x['Ngày']:%d/%m}: {fmt_int(x['Trọng Số'])} / {x['Giá Trị']:.1f}% / "
                             + (f"{gan_map[x['Ngày']]:.1f}%" if x["Ngày"] in gan_map else "—")
                             for _, x in g_d.iterrows())
                         return bc_1on1_prompt(r_bc, extra_bc, ngay_txt)
@@ -4397,29 +5459,50 @@ if PAGE == "tong_quan":
         with _sub_tab1[2]:
             w30 = REF_DATE - timedelta(days=29)
             section(f"Diễn biến các chỉ số vận hành — 30 ngày gần nhất ({fmt_ky(w30, REF_DATE)})")
-            series = [("%GTC tổng", daily(sl(g_gtc, w30, REF_DATE)), PRIMARY),
-                      ("%GTC TikTok", daily(sl(g_tts, w30, REF_DATE)), "#00B4D8"),
-                      ("ODR TikTok", daily(sl(g_odr, w30, REF_DATE)), SUCCESS),
-                      ("%Trả hàng", daily(sl(g_tra, w30, REF_DATE)), DANGER)]
-            series = [(n, d, c) for n, d, c in series if not d.empty]
+            # Small multiples 2×2: mỗi chỉ số một ô riêng, trục phóng riêng, đường KPI riêng; nhãn chỉ ở điểm cuối,
+            # cao nhất, thấp nhất và các ngày không đạt KPI (ODR ~99% và trả hàng ~6% không còn chung một trục).
+            series = [("%GTC tổng", daily(sl(g_gtc, w30, REF_DATE)), PRIMARY, t_gtc_ov, True),
+                      ("%GTC TikTok", daily(sl(g_tts, w30, REF_DATE)), PRIMARY, t_tts_ov, True),
+                      ("ODR TikTok", daily(sl(g_odr, w30, REF_DATE)), PRIMARY, t_odr_ov, True),
+                      ("Tỷ lệ trả hàng (càng thấp càng tốt)", daily(sl(g_tra, w30, REF_DATE)), DANGER, t_tra_ov, False)]
+            series = [x for x in series if not x[1].empty]
+            # KPI theo đúng tháng của từng ngày (30 ngày có thể vắt qua 2 tháng, mỗi tháng một mốc).
+            k_thang = {
+                "%GTC tổng": lambda w: kpi_target([["kpi", "gtc"], ["% gtc"], ["gtc"]], 70.0,
+                                                  exclude=["tts", "tiktok"], bc=bc_ov, when=w),
+                "%GTC TikTok": lambda w: kpi_target([["gtc tts"], ["tts"], ["tiktok"]], 80.0, bc=bc_ov, when=w),
+                "ODR TikTok": lambda w: kpi_target([["odr"]], 98.0, bc=bc_ov, when=w),
+                "Tỷ lệ trả hàng (càng thấp càng tốt)": lambda w: kpi_target([["tra hang"], ["tra"]], 5.0,
+                                                                            bc=bc_ov, when=w),
+            }
             if series:
-                fig_ov = go.Figure()
-                pos_ov = label_layout([d["Giá Trị"] for _, d, _ in series])
-                for (name, d, color), (tpos, off) in zip(series, pos_ov):
-                    fig_ov.add_trace(go.Scatter(x=d["Ngày"], y=d["Giá Trị"], name=name,
-                                                mode="lines+markers+text",
-                                                line=dict(color=color, width=3), marker=dict(size=6),
-                                                hoverinfo="x+y+name",
-                                                text=point_labels(d["Giá Trị"], pct_label, 10, off),
-                                                textposition=tpos, cliponaxis=False,
-                                                textfont=dict(color=color, **LABEL_FONT)))
-                fig_ov.add_hline(y=t_gtc_ov, line_dash="dot", line_color=ACCENT, line_width=2,
-                                 annotation_text="KPI GTC", annotation_position="top left")
-                fig_ov.update_yaxes(ticksuffix="%")
-                fig_ov.update_xaxes(tickformat="%d/%m")
-                fig_ov.update_layout(height=480)
-                plot_chart(fig_ov, width="stretch")
-                if max(len(d) for _, d, _ in series) < 2:
+                fig_ov = make_subplots(rows=2, cols=2, shared_xaxes=True, vertical_spacing=0.16,
+                                       horizontal_spacing=0.08, subplot_titles=[x[0] for x in series])
+                for i, (name, d, color, tgt, hib) in enumerate(series):
+                    r_, c_ = i // 2 + 1, i % 2 + 1
+                    fig_ov.add_trace(go.Scatter(x=d["Ngày"], y=d["Giá Trị"], name=name, mode="lines+markers+text",
+                                                line=dict(color=color, width=2.5), marker=dict(size=5),
+                                                hovertemplate="%{x|%d/%m}<br>%{y:.2f}%<extra>" + name + "</extra>",
+                                                text=key_labels(d["Giá Trị"], pct_label, tgt, hib),
+                                                textposition="top center", cliponaxis=False,
+                                                textfont=dict(color=color, **LABEL_FONT)), row=r_, col=c_)
+                    ys = list(d["Giá Trị"])
+                    if tgt:
+                        _kc: dict = {}
+                        kd = [_kc.setdefault((x.year, x.month), k_thang[name](x)) for x in d["Ngày"]]
+                        ys += kd
+                        fig_ov.add_trace(go.Scatter(x=d["Ngày"], y=kd, mode="lines+text", line_shape="hv",
+                                                    line=KPI_LINE, hoverinfo="skip", showlegend=False,
+                                                    text=[""] * (len(kd) - 1) + [f"{kpi_ten()} {kpi_txt(kd[-1])}%"],
+                                                    textposition="bottom left",
+                                                    textfont=dict(size=10, color=KPI_LINE["color"])),
+                                         row=r_, col=c_)
+                    rng = zoom_range(ys, True)
+                    fig_ov.update_yaxes(ticksuffix="%", row=r_, col=c_, **({"range": rng} if rng else {}))
+                fig_ov.update_layout(height=560, showlegend=False, margin=dict(t=60, b=60))
+                fig_ov.update_annotations(font=dict(size=13, color=PRIMARY))
+                plot_chart(fig_ov, ky=fmt_ky(w30, REF_DATE), width="stretch")
+                if max(len(x[1]) for x in series) < 2:
                     st.caption("Mới có 1 ngày dữ liệu — biểu đồ sẽ đầy đủ khi sheet tích lũy thêm ngày.")
             else:
                 note("Chưa có dữ liệu vận hành trong 30 ngày gần nhất.")
@@ -4430,7 +5513,7 @@ if PAGE == "tong_quan":
                 f"""Ngày phân tích: {REF_DATE:%d/%m/%Y}. Phạm vi: {bc_ov}.
 
 CHỈ SỐ HÔM NAY (so với hôm trước):
-- Sản lượng: {p_vol['n']:,.0f} đơn (hôm trước {p_vol['n1']:,.0f})
+- Sản lượng: {fmt_int(p_vol['n'])} đơn (hôm trước {fmt_int(p_vol['n1'])})
 - %GTC tổng: {p_gtc['n']:.2f}% (hôm trước {p_gtc['n1']:.2f}%) — KPI {t_gtc_ov:.2f}%
 - %GTC TikTok: {p_tts['n']:.2f}% (hôm trước {p_tts['n1']:.2f}%) — KPI {t_tts_ov:.2f}%
 - ODR TikTok: {p_odr['n']:.2f}% (hôm trước {p_odr['n1']:.2f}%) — KPI {t_odr_ov:.2f}%
@@ -4493,6 +5576,12 @@ if PAGE == "van_hanh":
         # Mốc OPR lấy ở sheet KPI nếu có cột OPR; chưa có thì không vẽ đường mốc (không tự đặt số).
         t_opr_vh = kpi_target([["opr"]], 0.0, bc=bc_vh, when=b_vh) or None
         t_odr_vh = kpi_target([["odr"]], 98.0, bc=bc_vh, when=b_vh)
+        # KPI riêng từng bưu cục cho biểu đồ "So sánh giữa bưu cục" (mỗi bưu cục một mốc).
+        k_gtc_bc = lambda b: kpi_target([["kpi", "gtc"], ["% gtc"], ["gtc"]], 70.0,  # noqa: E731
+                                        exclude=["tts", "tiktok"], bc=b, when=b_vh)
+        k_tts_bc = lambda b: kpi_target([["gtc tts"], ["tts"], ["tiktok"]], 80.0, bc=b, when=b_vh)  # noqa: E731
+        k_tra_bc = lambda b: kpi_target([["tra hang"], ["tra"]], 5.0, bc=b, when=b_vh)  # noqa: E731
+        k_opr_bc = lambda b: kpi_target([["opr"]], 0.0, bc=b, when=b_vh) or None  # noqa: E731
         s_gan = sl(scope(M_GAN, bc_vh), a_vh, b_vh)
         s_gan_tts = sl(scope(M_GAN_TTS, bc_vh), a_vh, b_vh)
         s_lead = sl(scope(M_LEAD, bc_vh), a_vh, b_vh)
@@ -4502,18 +5591,21 @@ if PAGE == "van_hanh":
         _sub_tab2 = st.tabs(_tabs_vh, key="tabs_vh", default=goto_tab("van_hanh", _tabs_vh))
         with _sub_tab2[0]:
             # 2.1 GTC tổng
-            section("1. Báo cáo GTC tổng")
-            period_cards(scope(M_GTC, bc_vh), b_vh, "%", True, "wavg", "%GTC")
+            section("Báo cáo GTC tổng")
+            period_cards(scope(M_GTC, bc_vh), b_vh, "%", True, "wavg", "%GTC", target=t_gtc_vh)
+            _nn = nguyen_nhan_gtc(bc_vh, min(pd.Timestamp(b_vh), REF_DATE))
+            if _nn:
+                st.markdown(_nn, unsafe_allow_html=True)
             cA, cB = st.columns([1.6, 1])
             with cA:
                 combo_chart(cs(M_GTC), "Sản lượng, %GTC và % gán đơn theo ngày", "Sản lượng", "% GTC", t_gtc_vh,
                             gan_df=cs(M_GAN))
             with cB:
-                bc_bar_chart(sl(M_GTC, a_vh, b_vh), t_gtc_vh, True, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh))
+                bc_bar_chart(sl(M_GTC, a_vh, b_vh), k_gtc_bc, True, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh), key="gtc")
 
         with _sub_tab2[1]:
             # 2.2 Sản lượng và %GTC theo ca
-            section("2. Sản lượng và %GTC theo ca làm việc")
+            section("Sản lượng và %GTC theo ca làm việc")
             lh_options = (sorted({x for x in M_CA["Chiều"].dropna().astype(str).str.strip().unique()
                                   if x and x.lower() != "nan"})
                           if "Chiều" in M_CA.columns else [])
@@ -4529,20 +5621,88 @@ if PAGE == "van_hanh":
                 g["r"] = np.where(g["w"] > 0, g["_p"] / g["w"], np.nan)
                 return g
 
-            g_ca = ca_daily(s_ca)            # bảng: đúng khoảng đã chọn
+            g_ca = ca_daily(s_ca)            # ô số liệu: đúng khoảng đã chọn
             g_ca_chart = ca_daily(cs(M_CA))  # biểu đồ: ít nhất 7 ngày
+            pa_ca, pb_ca = cung_ky(a_vh, b_vh)
+            g_ca_ck = ca_daily(sl(scope(M_CA, bc_vh), pa_ca, pb_ca))   # cùng kỳ tháng trước, cùng bộ lọc
+            ky_ck_ca = f"{pa_ca:%d/%m}–{pb_ca:%d/%m}"
             if not g_ca.empty:
+                # ca / loại hàng: xanh dương, tím, hồng đậm (đều cho chữ trắng đọc rõ trong cột chồng)
+                palette = [CAT[0], CAT[3], CAT[5]]
 
-                rows_ca = []
-                for ca in sorted(g_ca["Chiều"].unique()):
-                    sub_ca = g_ca[g_ca["Chiều"] == ca]
-                    rows_ca.append([esc(ca), f"{sub_ca['w'].sum():,.0f} đơn",
-                                    f"{wavg(sub_ca['r'], sub_ca['w']):,.2f}%"])
-                st.markdown(html_table(["Ca / loại hàng", "Sản lượng", "%GTC bình quân"], rows_ca),
-                            unsafe_allow_html=True)
+                def tong_ca(g, ca=None):
+                    """(sản lượng, %GTC bình quân gia quyền) của một ca, hoặc mọi ca đã chọn khi ca=None."""
+                    if g.empty:
+                        return 0.0, np.nan
+                    x = g if ca is None else g[g["Chiều"] == ca]
+                    w = float(x["w"].sum())
+                    return w, (wavg(x["r"], x["w"]) if w else np.nan)
+
+                # Ô số liệu: %GTC từng ca so với KPI công ty (viền xanh/đỏ) và cùng kỳ tháng trước (▲▼)
+                ca_list_ky = sorted(g_ca["Chiều"].unique())
+                muc = [("Tất cả ca đã chọn", None)] + [(c, c) for c in ca_list_ky]
+                so_cot = min(len(muc), 5)
+                for i0 in range(0, len(muc), so_cot):
+                    cot = st.columns(so_cot)
+                    for col, (ten, ca) in zip(cot, muc[i0:i0 + so_cot]):
+                        w, r = tong_ca(g_ca, ca)
+                        w_ck, r_ck = tong_ca(g_ca_ck, ca)
+                        if pd.notna(r_ck) and w_ck:
+                            delta = r - r_ck
+                            sub = f"so với cùng kỳ {ky_ck_ca} ({kpi_txt(round(r_ck, 2))}%)"
+                        else:
+                            delta, sub = None, f"chưa có số cùng kỳ {ky_ck_ca}"
+                        ky_txt = fmt_ky(a_vh, b_vh) + f" · {fmt_int(w)} đơn"
+                        if w_ck:
+                            ky_txt += f" ({(w - w_ck) / w_ck * 100:+.1f}% SL)"
+                        with col:
+                            st.markdown(metric_card(f"%GTC · {ten}", f"{r:,.2f}%", delta, "%", True,
+                                                    delta is not None, sub=sub, ky=ky_txt,
+                                                    target=t_gtc_vh, actual=r), unsafe_allow_html=True)
+
+                # So sánh từng ca: kỳ này / cùng kỳ / KPI công ty
+                cE, cF = st.columns(2)
+                with cE:
+                    fig_ss = go.Figure()
+                    nay = [tong_ca(g_ca, c)[1] for c in ca_list_ky]
+                    truoc = [tong_ca(g_ca_ck, c)[1] for c in ca_list_ky]
+                    fig_ss.add_trace(go.Bar(x=ca_list_ky, y=nay, name=f"Kỳ này {fmt_ky(a_vh, b_vh)}",
+                                            marker_color=PRIMARY, text=[pct_label(v) if pd.notna(v) else ""
+                                                                        for v in nay],
+                                            textposition="inside", insidetextanchor="end",
+                                            textfont=dict(color="#FFFFFF", **LABEL_FONT)))
+                    fig_ss.add_trace(go.Bar(x=ca_list_ky, y=truoc, name=f"Cùng kỳ {ky_ck_ca}",
+                                            marker_color="#9DB8D9", text=[pct_label(v) if pd.notna(v) else ""
+                                                                          for v in truoc],
+                                            textposition="inside", insidetextanchor="end",
+                                            textfont=dict(color="#1F2A44", **LABEL_FONT)))
+                    if t_gtc_vh:
+                        fig_ss.add_hline(y=t_gtc_vh, line_color=DANGER, line_dash="dash",
+                                         annotation_text=f"{kpi_ten()} {kpi_txt(t_gtc_vh)}%",
+                                         annotation_position="top right", annotation_bgcolor="#FFFFFF",
+                                         annotation_font=dict(color=DANGER, size=11))
+                    vals = [v for v in nay + truoc if pd.notna(v)] + ([t_gtc_vh] if t_gtc_vh else [])
+                    fig_ss.update_layout(barmode="group", height=430, title="%GTC theo ca: kỳ này · cùng kỳ · KPI",
+                                         legend=dict(orientation="h", y=-0.15))
+                    fig_ss.update_yaxes(ticksuffix="%", range=[max(0, min(vals) - 15) if vals else 0,
+                                                               min(105, max(vals) + 8) if vals else 100])
+                    plot_chart(fig_ss, width="stretch")
+                with cF:
+                    fig_sl = go.Figure()
+                    sl_nay = [tong_ca(g_ca, c)[0] for c in ca_list_ky]
+                    sl_truoc = [tong_ca(g_ca_ck, c)[0] for c in ca_list_ky]
+                    fig_sl.add_trace(go.Bar(x=ca_list_ky, y=sl_nay, name=f"Kỳ này {fmt_ky(a_vh, b_vh)}",
+                                            marker_color=PRIMARY, text=[num_label(v) for v in sl_nay],
+                                            textposition="outside", cliponaxis=False))
+                    fig_sl.add_trace(go.Bar(x=ca_list_ky, y=sl_truoc, name=f"Cùng kỳ {ky_ck_ca}",
+                                            marker_color="#9DB8D9", text=[num_label(v) if v else ""
+                                                                          for v in sl_truoc],
+                                            textposition="outside", cliponaxis=False))
+                    fig_sl.update_layout(barmode="group", height=430, title="Sản lượng theo ca: kỳ này · cùng kỳ",
+                                         legend=dict(orientation="h", y=-0.15))
+                    plot_chart(fig_sl, width="stretch")
 
                 cC, cD = st.columns(2)
-                palette = [PRIMARY, ACCENT, SUCCESS, "#00B4D8"]
                 with cC:
                     fig_ca1 = go.Figure()
                     for i, ca in enumerate(sorted(g_ca_chart["Chiều"].unique())):
@@ -4553,7 +5713,7 @@ if PAGE == "van_hanh":
                                                  hoverinfo="x+y+name", text=point_labels(sub_ca["w"], num_label),
                                                  textposition="inside", insidetextanchor="middle",
                                                  textfont=dict(color="#FFFFFF", **LABEL_FONT)))
-                    fig_ca1.update_layout(barmode="stack", title="Sản lượng theo ca", height=430)
+                    fig_ca1.update_layout(barmode="stack", title="Sản lượng theo ca từng ngày", height=430)
                     fig_ca1.update_xaxes(tickformat="%d/%m")
                     plot_chart(fig_ca1, width="stretch")
                 with cD:
@@ -4566,12 +5726,16 @@ if PAGE == "van_hanh":
                                                      mode="lines+markers+text",
                                                      line=dict(color=palette[i % len(palette)], width=3),
                                                      marker=dict(size=6), hoverinfo="x+y+name",
-                                                     text=point_labels(sub_ca["r"], pct_label, 10, pos_ca[i][1]),
+                                                     text=key_labels(sub_ca["r"], pct_label),
                                                      textposition=pos_ca[i][0], cliponaxis=False,
                                                      textfont=dict(color=palette[i % len(palette)],
                                                                    **LABEL_FONT)))
-                    fig_ca2.update_layout(title="%GTC theo ca", height=430)
-                    fig_ca2.update_yaxes(ticksuffix="%", range=[0, 100])
+                    if t_gtc_vh:
+                        fig_ca2.add_hline(y=t_gtc_vh, line_color=DANGER, line_dash="dash",
+                                          annotation_text=f"{kpi_ten()} {kpi_txt(t_gtc_vh)}%",
+                                          annotation_position="bottom right")
+                    fig_ca2.update_layout(title="%GTC theo ca từng ngày", height=430)
+                    fig_ca2.update_yaxes(ticksuffix="%")
                     fig_ca2.update_xaxes(tickformat="%d/%m")
                     plot_chart(fig_ca2, width="stretch")
             else:
@@ -4579,43 +5743,44 @@ if PAGE == "van_hanh":
 
         with _sub_tab2[2]:
             # 2.3 GTC TTS
-            section("3. GTC TikTok Shop")
-            period_cards(scope(M_TTS, bc_vh), b_vh, "%", True, "wavg", "%GTC TTS")
+            section("GTC TikTok Shop")
+            period_cards(scope(M_TTS, bc_vh), b_vh, "%", True, "wavg", "%GTC TTS", target=t_tts_vh)
             cG, cH = st.columns([1.6, 1])
             with cG:
                 combo_chart(cs(M_TTS), "Sản lượng, %GTC và % gán đơn TikTok Shop", "Sản lượng TTS", "% GTC TTS",
                             t_tts_vh, gan_df=cs(M_GAN_TTS))
             with cH:
-                bc_bar_chart(sl(M_TTS, a_vh, b_vh), t_tts_vh, True, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh))
+                bc_bar_chart(sl(M_TTS, a_vh, b_vh), k_tts_bc, True, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh), key="tts")
 
             # 2.4 ODR TTS
-            section("4. ODR TikTok Shop — cam kết giao đúng hạn với sàn")
-            period_cards(scope(M_ODR, bc_vh), b_vh, "%", True, "wavg", "ODR")
-            line_chart(cs(M_ODR), "Tỷ lệ ODR theo ngày", ACCENT, "%", t_odr_vh)
+            section("ODR TikTok Shop — cam kết giao đúng hạn với sàn")
+            period_cards(scope(M_ODR, bc_vh), b_vh, "%", True, "wavg", "ODR", target=t_odr_vh)
+            line_chart(cs(M_ODR), "Tỷ lệ ODR theo ngày", PRIMARY, "%", t_odr_vh)
 
             # 2.4b OPR TTS
-            section("5. OPR TikTok Shop — lấy hàng đúng hạn")
-            period_cards(scope(M_OPR, bc_vh), b_vh, "%", True, "wavg", "OPR")
+            section("OPR TikTok Shop — lấy hàng đúng hạn")
+            period_cards(scope(M_OPR, bc_vh), b_vh, "%", True, "wavg", "OPR", target=t_opr_vh)
             cO, cP = st.columns([1.6, 1])
             with cO:
                 combo_chart(cs(M_OPR), "Đơn lấy thành công và %OPR TikTok Shop", "Đơn lấy thành công", "% OPR",
                             t_opr_vh, max_labels=9)
             with cP:
-                bc_bar_chart(sl(M_OPR, a_vh, b_vh), t_opr_vh, True, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh))
+                bc_bar_chart(sl(M_OPR, a_vh, b_vh), k_opr_bc, True, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh), key="opr")
 
         with _sub_tab2[3]:
             # 2.5 Trả hàng
-            section("6. Tỷ lệ trả hàng (càng thấp càng tốt)")
-            period_cards(scope(M_TRA, bc_vh), b_vh, "%", False, "wavg", "%Trả hàng")
+            section("Tỷ lệ trả hàng (càng thấp càng tốt)")
+            period_cards(scope(M_TRA, bc_vh), b_vh, "%", False, "wavg", "%Trả hàng", target=t_tra_vh)
             cE, cF = st.columns([1.6, 1])
             with cE:
-                line_chart(cs(M_TRA), "Tỷ lệ trả hàng theo ngày", DANGER, "%", t_tra_vh)
+                line_chart(cs(M_TRA), "Tỷ lệ trả hàng theo ngày", DANGER, "%", t_tra_vh, hib=False)
             with cF:
-                bc_bar_chart(sl(M_TRA, a_vh, b_vh), t_tra_vh, False, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh))
+                bc_bar_chart(sl(M_TRA, a_vh, b_vh), k_tra_bc, False, "So sánh giữa bưu cục", ky=fmt_ky(a_vh, b_vh), key="tra")
 
             # 2.6 GTB thu tiền
-            section("7. Tỷ lệ GTB — giao thất bại nhưng thu được tiền")
-            period_cards(scope(M_GTB, bc_vh), b_vh, "%", True, "wavg", "%GTB")
+            section("Tỷ lệ GTB — giao thất bại nhưng thu được tiền")
+            period_cards(scope(M_GTB, bc_vh), b_vh, "%", True, "wavg", "%GTB",
+                         target=kpi_target([["gtb"]], 0.0, bc=bc_vh, when=b_vh) or None)
             cQ, cR = st.columns([1.6, 1])
             with cQ:
                 line_chart(cs(M_GTB), "Tỷ lệ GTB thu tiền theo ngày", SUCCESS, "%")
@@ -4640,7 +5805,7 @@ BÌNH QUÂN TRONG KHOẢNG ĐÃ LỌC:
 - OPR TikTok (lấy hàng đúng hạn): {_w(s_opr):.2f}%{f" (KPI {t_opr_vh:.2f}%)" if t_opr_vh else ""}
 - Tỷ lệ gán: {_w(s_gan):.2f}%
 - Leadtime bình quân: {s_lead['Giá Trị'].mean() if not s_lead.empty else 0:.2f} giờ
-- Tổng sản lượng: {s_gtc['Trọng Số'].sum() if not s_gtc.empty else 0:,.0f} đơn""")
+- Tổng sản lượng: {fmt_int(s_gtc['Trọng Số'].sum() if not s_gtc.empty else 0)} đơn""")
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -4690,10 +5855,10 @@ if PAGE == "kinh_doanh":
         _tabs_kd = ['Doanh thu', 'Khách hàng', 'Nhận định AI']
         _sub_tab3 = st.tabs(_tabs_kd, key="tabs_kd", default=goto_tab("kinh_doanh", _tabs_kd))
         with _sub_tab3[0]:
-            section("1. Doanh thu — so sánh N-1, W-1, M-1")
+            section("Doanh thu — so sánh N-1, W-1, M-1")
             p_kd = period_cards(dt_scope, b_kd, "đ", True, "sum", "Doanh thu")
 
-            section("2. Tiến độ doanh thu tháng so với KPI")
+            section("Tiến độ doanh thu tháng so với KPI")
             kpi_dt_sheet = kpi_target([["doanh thu"]], 0.0, bc=bc_kd, when=b_kd)
             # Mục tiêu cố định, chỉ hiển thị (không cho chỉnh trên dashboard); muốn đổi thì sửa sheet KPI.
             target_dt = kpi_dt_sheet if kpi_dt_sheet > 0 else 71_000_000.0
@@ -4714,22 +5879,40 @@ if PAGE == "kinh_doanh":
             with d2:
                 e1, e2, e3 = st.columns(3)
                 with e1:
-                    st.markdown(metric_card("Lũy kế tháng (VNĐ)", fmt_money(p_kd["m"]), None,
-                                            sub=f"đã qua {days_done}/{days_total} ngày", ky=fmt_ky(m_start, b_kd),
-                                            unit="đ", spark=spark_of(dt_scope, b_kd, "sum")),
-                                unsafe_allow_html=True)
+                    # % hoàn thành mục tiêu so với % thời gian đã qua: biết ngay có kịp về đích không
+                    ht = p_kd["m"] / target_dt * 100 if target_dt else 0.0
+                    tg = days_done / days_total * 100
+                    kip = ht >= tg      # % hoàn thành theo kịp % thời gian đã qua thì xanh, chậm hơn thì đỏ
+                    html = metric_card("Lũy kế tháng (VNĐ)", fmt_money(p_kd["m"]), None, "đ",
+                                       sub=f"đạt {ht:.1f}% mục tiêu · thời gian đã qua {tg:.0f}% "
+                                           f"({days_done}/{days_total} ngày) · {'kịp tiến độ' if kip else 'chậm tiến độ'}",
+                                       ky=fmt_ky(m_start, b_kd), spark=spark_of(dt_scope, b_kd, "sum"))
+                    k = "ok" if kip else "bad"
+                    st.markdown(html.replace("class='metric-card ", f"class='metric-card {k} ", 1)
+                                    .replace("class='m-value ", f"class='m-value {k} ", 1), unsafe_allow_html=True)
                 with e2:
                     st.markdown(metric_card("Dự kiến cuối tháng (VNĐ)", fmt_money(forecast_dt), None,
                                             sub="theo tốc độ hiện tại", accent=True,
                                             ky=f"Đến {month_end(m_start):%d/%m/%Y}"),
                                 unsafe_allow_html=True)
                 with e3:
-                    thieu = max(target_dt - forecast_dt, 0)
-                    st.markdown(metric_card("Còn thiếu so với mục tiêu (VNĐ)", fmt_money(thieu), None,
-                                            sub="nếu giữ nguyên tốc độ", ky=f"Tháng {b_kd:%m/%Y}"),
-                                unsafe_allow_html=True)
+                    chenh = forecast_dt - target_dt
+                    tl = forecast_dt / target_dt * 100 if target_dt else 0.0
+                    if chenh >= 0:      # dự kiến vượt: không ghi "Còn thiếu 0 đ" gây hiểu nhầm
+                        html = metric_card("Dự kiến vượt mục tiêu (VNĐ)", "+" + fmt_money(chenh), None,
+                                           sub=f"dự kiến đạt {tl:.0f}% mục tiêu nếu giữ nguyên tốc độ",
+                                           ky=f"Tháng {b_kd:%m/%Y}")
+                        html = html.replace("class='metric-card ", "class='metric-card ok ", 1) \
+                                   .replace("class='m-value ", "class='m-value ok ", 1)
+                    else:
+                        html = metric_card("Còn thiếu so với mục tiêu (VNĐ)", fmt_money(-chenh), None,
+                                           sub=f"dự kiến chỉ đạt {tl:.0f}% mục tiêu nếu giữ nguyên tốc độ",
+                                           ky=f"Tháng {b_kd:%m/%Y}")
+                        html = html.replace("class='metric-card ", "class='metric-card bad ", 1) \
+                                   .replace("class='m-value ", "class='m-value bad ", 1)
+                    st.markdown(html, unsafe_allow_html=True)
 
-            section("3. Biểu đồ doanh thu theo ngày")
+            section("Biểu đồ doanh thu theo ngày")
             # Lọc 1 ngày / vài ngày thì biểu đồ vẫn vẽ 7 ngày gần nhất để thấy diễn biến.
             kd_chart_a = a_kd if (b_kd - a_kd).days >= 6 else b_kd - timedelta(days=6)
             d_kd_range = sl(dt_scope, kd_chart_a, b_kd)
@@ -4737,25 +5920,44 @@ if PAGE == "kinh_doanh":
                 # Vẽ theo từng ngày trong khoảng đã lọc. Khoảng ngày do bộ lọc "Chọn nhanh"
                 # quyết định nên không cần thêm ô "Gộp theo" nữa.
                 plot_kd = d_kd_range.groupby("Ngày", as_index=False)["Giá Trị"].sum()
+                # Mốc tham chiếu: mục tiêu tháng chia đều cho số ngày trong tháng; cột thấp hơn mốc tô nhạt đỏ.
+                muc_ngay = target_dt / days_total if target_dt else 0.0
+                mau_kd = [PRIMARY if (not muc_ngay or v >= muc_ngay) else "#E8A1A8" for v in plot_kd["Giá Trị"]]
                 fig_kd = px.bar(plot_kd, x="Ngày", y="Giá Trị", title="Doanh thu theo ngày")
-                fig_kd.update_traces(marker_color=PRIMARY, marker_line_width=0,
+                fig_kd.update_traces(marker_color=mau_kd, marker_line_width=0,
                                      text=point_labels(plot_kd["Giá Trị"], money_label),
                                      textposition="outside", cliponaxis=False,
-                                     textfont=dict(color=PRIMARY, **LABEL_FONT),
+                                     textfont=dict(color=TEXT, **LABEL_FONT),
                                      hovertemplate="%{x|%d/%m/%Y}<br>%{y:,.0f} đ<extra></extra>")
+                if muc_ngay:
+                    fig_kd.add_hline(y=muc_ngay, line_dash="dash", line_color=KPI_LINE["color"], line_width=1.5,
+                                     annotation_text=f"Mục tiêu/ngày {money_label(muc_ngay)}",
+                                     annotation_position="top left", annotation_bgcolor="rgba(255,255,255,0.9)",
+                                     annotation_yshift=4,
+                                     annotation_font=dict(size=11, color=KPI_LINE["color"]))
                 fig_kd.update_xaxes(tickformat="%d/%m", title_text=None)
-                fig_kd.update_yaxes(tickformat=",.0f", title_text="Doanh thu (đ)")
+                y_top = float(max(plot_kd["Giá Trị"].max(), muc_ngay)) * 1.25
+                tv = list(np.linspace(0, y_top, 5))
+                # trục tiền ghi kiểu Việt Nam ("2,5 tr đ"), không ghi 2,500,000
+                fig_kd.update_yaxes(range=[0, y_top], tickvals=tv, ticktext=[money_label(v) for v in tv],
+                                    title_text="Doanh thu")
                 fig_kd.update_layout(height=380, showlegend=False, margin=dict(t=90, b=70))
                 plot_chart(fig_kd, width="stretch")
             else:
                 note("Chưa có doanh thu trong khoảng đã chọn.")
 
         with _sub_tab3[1]:
-            section("4. Phễu tiếp xúc khách hàng mới")
+            section("Phễu tiếp xúc khách hàng mới")
             pheu_df = DF_PHEU.copy()
-            if not pheu_df.empty and "Bưu Cục" in pheu_df.columns and bc_kd != "Tất cả":
-                pheu_df = pheu_df[pheu_df["Bưu Cục"].map(norm) == norm(bc_kd)]
-            status_col = pick_col(pheu_df, [["trang thai"]])
+            pheu_khong_bc = False
+            if not pheu_df.empty and bc_kd != "Tất cả":
+                loc = (pheu_df[pheu_df["Bưu Cục"].map(norm) == norm(bc_kd)] if "Bưu Cục" in pheu_df.columns
+                       else pheu_df.iloc[0:0])
+                pheu_khong_bc = loc.empty      # sheet phễu không ghi bưu cục -> báo đúng lý do
+                pheu_df = loc
+            status_col = pick_col(DF_PHEU, [["trang thai"]])
+            if pheu_khong_bc:
+                note(f"Sheet phễu khách hàng chưa ghi bưu cục {bc_kd}. Chọn bưu cục 'Tất cả' để xem phễu.")
 
             fA, fB = st.columns([1, 1.2])
             with fA:
@@ -4763,18 +5965,20 @@ if PAGE == "kinh_doanh":
                     cnt = (pheu_df.groupby(status_col).size().reset_index(name="Số lượng")
                            .sort_values("Số lượng", ascending=False))
                     top = float(cnt["Số lượng"].max()) or 1.0
-                    labels = [f"{st_} · {n:,} ({n / top:.0%})"
+                    labels = [f"{st_} · {fmt_int(n)} ({n / top:.0%})"
                               for st_, n in zip(cnt[status_col], cnt["Số lượng"])]
                     fig_funnel = go.Figure(go.Funnel(
                         y=labels, x=cnt["Số lượng"], textinfo="none",
-                        marker=dict(color=[PRIMARY, "#00B4D8", ACCENT, SUCCESS, MUTED]),
+                        # phễu: một tông xanh từ đậm (bước đầu) tới nhạt (bước sau)
+                        marker=dict(color=(["#005A8C", "#0077B6", "#3D96CC", "#7DB8DE", "#B5D6EC"]
+                                           + ["#B5D6EC"] * max(0, len(cnt) - 5))[:len(cnt)]),
                         connector=dict(line=dict(color=LINE, width=1))))
                     fig_funnel.update_yaxes(tickfont=dict(size=12))
                     fig_funnel.update_layout(title="Phễu trạng thái khách hàng", height=380, funnelgap=0.12, margin=dict(l=20, r=20),
                                              showlegend=False,
                                              hovermode="closest")
                     plot_chart(fig_funnel, width="stretch")
-                else:
+                elif not pheu_khong_bc:
                     note("Chưa đọc được cột Trạng thái trong sheet phễu khách hàng.")
             with fB:
                 if not pheu_df.empty and status_col:
@@ -4782,20 +5986,21 @@ if PAGE == "kinh_doanh":
                            .sort_values("Số lượng", ascending=False))
                     st.dataframe(cnt, width="stretch", hide_index=True,
                                  height=min(72 + 54 * len(cnt), 460))
-                    st.markdown(metric_card("Tổng khách trong phễu", f"{len(pheu_df):,}", None,
+                    st.markdown(metric_card("Tổng khách trong phễu", f"{fmt_int(len(pheu_df))}", None,
                                             sub="tất cả trạng thái"), unsafe_allow_html=True)
                 else:
                     note("Không có dữ liệu phễu.")
 
-            section("5. Danh sách khách hàng tiềm năng")
-            kh_src = DF_KHM if not DF_KHM.empty else pheu_df
+            section("Danh sách khách hàng tiềm năng")
+            # Lấy sheet nào CÓ cột Trạng thái: sheet Khách hàng mới không có cột này, sheet phễu thì có.
+            kh_src = next((f for f in (DF_KHM, pheu_df) if not f.empty and pick_col(f, [["trang thai"]])), pheu_df)
             kh_status = pick_col(kh_src, [["trang thai"]])
             if not kh_src.empty and kh_status:
                 tn = kh_src[kh_src[kh_status].astype(str).map(lambda x: "tiem nang" in norm(x))]
                 if not tn.empty:
                     drop_cols = [c for c in tn.columns if tn[c].isna().all()]
                     tn_show = tn.drop(columns=drop_cols)
-                    st.markdown(metric_card("Khách hàng tiềm năng chờ chốt", f"{len(tn_show):,}",
+                    st.markdown(metric_card("Khách hàng tiềm năng chờ chốt", f"{fmt_int(len(tn_show))}",
                                             None, accent=True, sub="đang trong danh sách"),
                                 unsafe_allow_html=True)
                     st.dataframe(tn_show, width="stretch", hide_index=True, height=340)
@@ -4804,8 +6009,21 @@ if PAGE == "kinh_doanh":
                                        "khach_hang_tiem_nang.csv", "text/csv", key="dl_tn", on_click="ignore")
                 else:
                     note("Không có dòng nào ở trạng thái 'Khách hàng tiềm năng'.")
+            elif not pheu_khong_bc:
+                note("Cần cột Trạng thái trong sheet Khách hàng mới hoặc sheet phễu để lọc danh sách tiềm năng.")
+
+            section(f"Khách hàng mới · {fmt_ky(a_kd, b_kd)}")
+            khm = DF_KHM
+            if not khm.empty and "Ngày" in khm.columns:
+                khm = khm[(khm["Ngày"] >= a_kd) & (khm["Ngày"] <= b_kd)]
+            if not khm.empty and "Bưu Cục" in khm.columns and bc_kd != "Tất cả":
+                khm = khm[khm["Bưu Cục"].map(norm) == norm(bc_kd)]
+            if khm.empty:
+                note("Không có khách hàng mới trong khoảng ngày đã chọn.")
             else:
-                note("Cần cột Trạng thái trong sheet Khách hàng mới để lọc danh sách tiềm năng.")
+                khm = khm.drop(columns=[c for c in khm.columns if khm[c].isna().all()])
+                st.dataframe(khm, width="stretch", hide_index=True, height=min(72 + 36 * len(khm), 400),
+                             column_config={"Ngày": st.column_config.DateColumn(format="DD/MM/YYYY")})
 
         with _sub_tab3[2]:
             ai_advisor(
@@ -4821,7 +6039,7 @@ TIẾN ĐỘ THÁNG:
 - Mục tiêu tháng: {fmt_money(target_dt)}
 - Đã qua {days_done}/{days_total} ngày
 - Dự phóng cuối tháng: {fmt_money(forecast_dt)}
-- Còn thiếu so với mục tiêu: {fmt_money(max(target_dt - forecast_dt, 0))}
+- {"Dự kiến vượt mục tiêu" if forecast_dt >= target_dt else "Còn thiếu so với mục tiêu"}: {fmt_money(abs(target_dt - forecast_dt))} (dự kiến đạt {forecast_dt / target_dt * 100 if target_dt else 0:.0f}% mục tiêu)
 
 KHÁCH HÀNG: {len(pheu_df) if not pheu_df.empty else 0} khách trong phễu.""")
 
@@ -4904,7 +6122,7 @@ if PAGE == "canh_bao_ns":
                         section(f"Chi tiết: {r_nv['Nhân viên']}")
                         fig_nv, d_nv = hr_staff_chart(hr_day, r_nv["_ma"], hr_ref, hr_low)
                         co_lam = d_nv[d_nv["Gán"] > 0]
-                        m1, m2, m3, m4 = st.columns(4)
+                        m1, m2, m3, m5, m4 = st.columns(5)
                         p7, p_prev = r_nv["%GTC 7 ngày"], r_nv["%GTC 7 ngày trước"]
                         co_p7, co_prev = p7 is not None and pd.notna(p7), p_prev is not None and pd.notna(p_prev)
                         with m1:
@@ -4927,6 +6145,16 @@ if PAGE == "canh_bao_ns":
                                                     sub=f"làm gần nhất {pd.Timestamp(r_nv['Ngày làm cuối']):%d/%m}",
                                                     ky=fmt_ky(hr_ref - timedelta(days=29), hr_ref)),
                                         unsafe_allow_html=True)
+                        with m5:
+                            l30 = (d_nv.set_index("Ngày")["Lương"].dropna() if "Lương" in d_nv
+                                   else pd.Series(dtype=float))
+                            st.markdown(metric_card("Lương 30 ngày (VNĐ)", fmt_money(l30.sum()) if len(l30) else "—",
+                                                    None, "đ",
+                                                    sub=(f"TB {fmt_money(l30.mean())}/ngày · {len(l30)} ngày có lương"
+                                                         if len(l30) else "chưa có số trong sheet Lương"),
+                                                    ky=fmt_ky(hr_ref - timedelta(days=29), hr_ref),
+                                                    spark=spark_by_day(l30) if len(l30) else None, spark_fmt="%d/%m"),
+                                        unsafe_allow_html=True)
                         with m4:
                             st.markdown(metric_card("Mức cảnh báo", str(r_nv["Mức"]), None,
                                                     sub=r_nv["_tags"].replace("|", " · "), accent=r_nv["Mức"] == "Cao",
@@ -4937,8 +6165,9 @@ if PAGE == "canh_bao_ns":
                         section("Hướng dẫn NVXL trao đổi 1:1")
                         def hr_prompt() -> str:
                             ngay_txt = "\n".join(
-                                f"  {x['Ngày']:%d/%m}: {int(x['Gán'])} / {int(x['GTC'])} / {x['r']:.1f}%"
-                                if x["Gán"] > 0 else f"  {x['Ngày']:%d/%m}: không có đơn"
+                                (f"  {x['Ngày']:%d/%m}: {int(x['Gán'])} / {int(x['GTC'])} / {x['r']:.1f}%"
+                                 if x["Gán"] > 0 else f"  {x['Ngày']:%d/%m}: không có đơn")
+                                + (f" · lương {fmt_money(x['Lương'])}" if pd.notna(x.get("Lương")) else "")
                                 for _, x in d_nv.tail(14).iterrows())
                             return hr_1on1_prompt(r_nv, hr_low, ngay_txt)
 
@@ -4998,21 +6227,151 @@ if PAGE == "canh_bao_ns":
 # ═══════════════════════════════════════════════════════════════════════
 # TAB 4 — NĂNG SUẤT VÀ LƯƠNG
 # ═══════════════════════════════════════════════════════════════════════
+def ca_khung(d: pd.DataFrame, c_tong: str, c_gtc: str, ca: str | None, kieu: str) -> pd.DataFrame:
+    """Khung theo ngày (Ngày | Bưu Cục | Giá Trị | Trọng Số) của sheet theo ca để dùng get_period_data /
+    period_cards. ca=None: tổng các ca. kieu="pct": Giá Trị = %GTC, Trọng Số = tổng đơn (bình quân gia quyền);
+    kieu="gtc": Giá Trị = số đơn GTC (cộng)."""
+    x = d if ca is None else d[d["Ca"].astype(str).str.strip() == ca]
+    x = x.assign(_t=pd.to_numeric(x[c_tong], errors="coerce").fillna(0),
+                 _g=pd.to_numeric(x[c_gtc], errors="coerce").fillna(0))
+    g = x.groupby("Ngày").agg(t=("_t", "sum"), gg=("_g", "sum")).reset_index()
+    g = g[g["t"] > 0]
+    return pd.DataFrame({"Ngày": g["Ngày"], "Bưu Cục": "Tất cả",
+                         "Giá Trị": (g["gg"] / g["t"] * 100) if kieu == "pct" else g["gg"],
+                         "Trọng Số": g["t"] if kieu == "pct" else 1.0})
+
+
+def ca_canh_bao(d_all: pd.DataFrame, c_tong: str, c_gtc: str, ca_ds: list[str], ref) -> str:
+    """Dòng cảnh báo khi %GTC hoặc sản lượng GTC của từng ca GIẢM so với N-1, W-1, M-1 (khung cùng số ngày)."""
+    ten_ky = {"n": ("ngày", "N-1"), "w": ("tuần", "W-1"), "m": ("tháng", "M-1")}
+    dong = []
+    for ca in ca_ds:
+        p_r = get_period_data(ca_khung(d_all, c_tong, c_gtc, ca, "pct"), ref)
+        p_g = get_period_data(ca_khung(d_all, c_tong, c_gtc, ca, "gtc"), ref, "sum")
+        y = []
+        for k, (ky, so) in ten_ky.items():
+            if p_r[f"has_{k}"] and p_r[f"has_{k}1"] and p_r[k] < p_r[k + "1"]:
+                y.append(f"%GTC {ky} {p_r[k]:.2f}% giảm <b>{p_r[k + '1'] - p_r[k]:.2f}</b> điểm so với {so} "
+                         f"({p_r[k + '1']:.2f}%)")
+            if p_g[f"has_{k}"] and p_g[f"has_{k}1"] and p_g[k] < p_g[k + "1"] and p_g[k + "1"]:
+                y.append(f"sản lượng GTC {ky} {fmt_int(p_g[k])} đơn giảm <b>{fmt_int(p_g[k + '1'] - p_g[k])}</b> đơn "
+                         f"({(p_g[k] / p_g[k + '1'] - 1) * 100:+.1f}%) so với {so}")
+        if y:
+            dong.append(f"<b>{esc(ca)}</b>: " + "; ".join(y))
+    if not dong:
+        return ("<div class='ghn-alert ok'><span class='a-tag tag-ok'>ỔN</span>%GTC và sản lượng GTC "
+                + ("các ca" if len(ca_ds) > 1 else esc(ca_ds[0])) + " không giảm so với N-1, W-1, M-1.</div>")
+    return ("<div class='ghn-alert danger'><span class='a-tag tag-danger'>CẢNH BÁO GIẢM</span>"
+            f"Tính đến {pd.Timestamp(ref):%d/%m/%Y}, kỳ trước cùng số ngày:" + "".join(f"<br>• {x}" for x in dong)
+            + "</div>")
+
+
+def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca_pick: str,
+                d_all: pd.DataFrame | None = None, ref=None) -> None:
+    """GTC theo ca (sheet Năng suất nhân viên theo ca): ô %GTC từng ca và cả hai ca, biểu đồ sản lượng gán, GTC
+    và %GTC từng ngày (theo ca đang chọn, Tất cả ca = tổng). %GTC = tổng GTC ÷ tổng đơn, không lấy trung bình các ngày."""
+    d = d.assign(_ca=d["Ca"].astype(str).str.strip(),
+                 _t=pd.to_numeric(d[c_tong], errors="coerce").fillna(0),
+                 _g=pd.to_numeric(d[c_gtc], errors="coerce").fillna(0))
+    d = d[d["_t"] > 0]
+    if d.empty:
+        return
+    section(f"GTC theo ca · {ky}")
+    ca_ds = sorted(d["_ca"].unique())
+    mau_ca = {c: [CAT[0], CAT[3], CAT[5]][i % 3] for i, c in enumerate(ca_ds)}
+    o = [(f"%GTC {c}", d[d["_ca"] == c], c) for c in ca_ds] + [("%GTC cả ngày (các ca)", d, None)]
+    co_ss = d_all is not None and not d_all.empty and ref is not None
+
+    def so_sanh(ca) -> str:
+        """Dòng chữ so với N-1, W-1, M-1 (tính đến `ref`, kỳ trước cùng số ngày): %GTC (điểm) và sản lượng GTC (đơn)."""
+        p_r = get_period_data(ca_khung(d_all, c_tong, c_gtc, ca, "pct"), ref)
+        p_g = get_period_data(ca_khung(d_all, c_tong, c_gtc, ca, "gtc"), ref, "sum")
+
+        def mt(v, dv):
+            if abs(v) < 1e-9:
+                return f"<span style='color:{MUTED}'>= 0 {dv}</span>"
+            mau = SUCCESS if v > 0 else DANGER
+            so = f"{abs(v):,.2f}" if dv == "điểm" else fmt_int(abs(v))
+            return f"<span style='color:{mau}'>{'▲' if v > 0 else '▼'} {so} {dv}</span>"
+        dong = []
+        for k, ten_k in (("n", "N-1"), ("w", "W-1"), ("m", "M-1")):
+            if not (p_r[f"has_{k}"] and p_r[f"has_{k}1"]):
+                dong.append(f"<b>{ten_k}</b>: <span style='color:{MUTED}'>chưa có số kỳ trước</span>")
+                continue
+            dong.append(f"<b>{ten_k}</b>: %GTC {mt(p_r[k] - p_r[k + '1'], 'điểm')} · GTC "
+                        f"{mt(p_g[k] - p_g[k + '1'], 'đơn')}")
+        return ("<div class='m-ss'>" + "<br>".join(dong) + "</div>")
+
+    for col, (ten, x, ca) in zip(st.columns(len(o)), o):
+        t, g = float(x["_t"].sum()), float(x["_g"].sum())
+        html = metric_card(ten, f"{g / t * 100:,.2f}%" if t else NO_DATA, None,
+                           sub=f"{fmt_int(g)} GTC / {fmt_int(t)} đơn · {x[c_nv].map(staff_id).nunique()} NV",
+                           ky=ky, accent=ten.startswith("%GTC cả"))
+        if co_ss:       # chèn dòng so sánh vào cuối ô (trước thẻ đóng của ô)
+            html = html[:html.rfind("</div>")] + so_sanh(ca) + "</div>"
+        with col:
+            st.markdown(html, unsafe_allow_html=True)
+    if co_ss:
+        st.caption(f"So với kỳ trước tính đến {pd.Timestamp(ref):%d/%m/%Y}: N-1 = ngày trước, W-1 / M-1 = cùng số "
+                   "ngày của tuần / tháng trước. %GTC tính theo điểm %, GTC theo số đơn.")
+        # cảnh báo ca nào giảm (theo ca đang chọn; Tất cả ca = từng ca)
+        ca_so = ca_pick if ca_pick in ca_ds else None
+        st.markdown(ca_canh_bao(d_all, c_tong, c_gtc, [ca_so] if ca_so else ca_ds, ref), unsafe_allow_html=True)
+
+    # Sản lượng gán, sản lượng GTC (cột) và %GTC (đường) từng ngày: theo ca đang chọn, Tất cả ca = tổng các ca
+    x = d if ca_pick not in ca_ds else d[d["_ca"] == ca_pick]
+    ng = x.groupby("Ngày").agg(t=("_t", "sum"), g=("_g", "sum")).reset_index()
+    ng["r"] = ng["g"] / ng["t"] * 100
+    ten_ca = "tổng các ca" if ca_pick not in ca_ds else ca_pick
+    mau_r = mau_ca.get(ca_pick, PRIMARY)
+    fig = two_row_fig(ng["Ngày"], [("Sản lượng gán", ng["t"], COL_VOL), ("Sản lượng GTC", ng["g"], PRIMARY)],
+                      [("%GTC", ng["r"], mau_r, "circle")], f"Sản lượng gán, GTC và %GTC từng ngày · {ten_ca}", 80.0)
+    plot_chart(fig, width="stretch")
+    st.caption("Nguồn: sheet Năng suất nhân viên theo ca. Sản lượng gán = Tổng đơn, sản lượng GTC = Tổng đơn GTC, "
+               "%GTC = GTC ÷ gán của "
+               + ("cả hai ca cộng lại" if ca_pick not in ca_ds else ca_pick) + " (mọi nhân viên trong bộ lọc); "
+               "đường đứt là mục tiêu 80%.")
+
+
 if PAGE == "nang_suat":
     with st.container():
         nv_col_luong = pick_col(DF_LUONG, [["nhan vien"]])
         nv_col_gtc = pick_col(DF_NSGTC, [["nhan vien"]])
         nv_col_ln = pick_col(DF_LUONG_NGAY, [["nhan vien"]])
 
-        n1, n2, n3 = st.columns([1.1, 1.3, 1.3])
+        n1, n2, n_q, n3 = st.columns([0.9, 1.1, 1.9, 1.2])
         with n1:
             bc_ns = st.selectbox("Bưu cục", ALL_BC, key="bc_ns")
+        with n_q:
+            if st.session_state.get("quick_ns") not in QUICK_NS:
+                st.session_state.pop("quick_ns", None)
+            quick_ns = st.radio("Chọn nhanh", QUICK_NS, horizontal=True, key="quick_ns",
+                                help="Kỳ lương: 01–15 hoặc 16–cuối tháng. Ngày: ngày có số liệu mới nhất. Tuần / "
+                                     "Tháng: từ đầu tuần / đầu tháng tới ngày có số liệu mới nhất. Vẫn tự sửa ngày "
+                                     "được ở ô Khoảng ngày.")
 
-        # Gom danh sách nhân viên từ CẢ HAI sheet, gộp theo mã để không bị trùng dòng.
+        # Chọn khoảng ngày TRƯỚC (ô vẫn nằm ở cột thứ 3) để danh sách nhân viên chỉ gồm người có số liệu
+        # trong khoảng đó — không hiện người đã nghỉ / chưa vào làm / không có đơn trong kỳ đang xem.
+        with n3:
+            ns_pa, ns_pb, _, _, _, _ = pay_period(REF_DATE)
+            if quick_ns == "Ngày":
+                ns_pa, ns_pb = REF_DATE, REF_DATE
+            elif quick_ns == "Tuần":
+                ns_pa, ns_pb = REF_DATE - timedelta(days=REF_DATE.weekday()), REF_DATE
+            elif quick_ns == "Tháng":
+                ns_pa, ns_pb = REF_DATE.replace(day=1), REF_DATE
+            a_ns, b_ns = synced_range_picker("Khoảng ngày", ns_pa, ns_pb, "date_ns", sync_token=quick_ns)
+
+        # Gom danh sách nhân viên từ các sheet, gộp theo mã để không bị trùng dòng.
+        c_gan_ds = pick_col(DF_NSGTC, [["san luong gan"], ["gan"]])
         staff_map: dict[str, str] = {}
         for _df, _col in ((DF_LUONG, nv_col_luong), (DF_NSGTC, nv_col_gtc), (DF_LUONG_NGAY, nv_col_ln)):
             if _col and not _df.empty:
                 _scoped = _df if bc_ns == "Tất cả" else _df[_df["Bưu Cục"].map(norm) == norm(bc_ns)]
+                if "Ngày" in _scoped.columns:
+                    _scoped = _scoped[(_scoped["Ngày"] >= a_ns) & (_scoped["Ngày"] <= b_ns)]
+                if _df is DF_NSGTC and c_gan_ds:      # sheet năng suất: chỉ tính ngày có đơn gán
+                    _scoped = _scoped[pd.to_numeric(_scoped[c_gan_ds], errors="coerce").fillna(0) > 0]
                 for raw in _scoped[_col].dropna().astype(str).str.strip().unique():
                     if not raw or raw == "nan":
                         continue
@@ -5022,12 +6381,13 @@ if PAGE == "nang_suat":
                         staff_map[key_id] = raw
 
         staff_display = {staff_label(v): k for k, v in staff_map.items()}
+        nv_opts = ["Tất cả"] + sorted(staff_display)
+        if st.session_state.get("nv_ns") not in nv_opts:      # người đang chọn không có số liệu trong khoảng mới
+            st.session_state["nv_ns"] = "Tất cả"
         with n2:
-            nv_ns = st.selectbox("Nhân viên", ["Tất cả"] + sorted(staff_display), key="nv_ns")
+            nv_ns = st.selectbox("Nhân viên", nv_opts, key="nv_ns",
+                                 help=f"{len(staff_display)} nhân viên có số liệu trong khoảng ngày đã chọn")
         nv_id = staff_display.get(nv_ns)
-        with n3:
-            ns_pa, ns_pb, _, _, _, _ = pay_period(REF_DATE)
-            a_ns, b_ns = date_range_picker("Khoảng ngày (theo kỳ lương)", ns_pa, ns_pb, "date_ns")
 
         def filter_staff(df, col):
             if df is None or df.empty:
@@ -5110,146 +6470,149 @@ if PAGE == "nang_suat":
                 return 0.0
             return float(d[cols].apply(pd.to_numeric, errors="coerce").sum().sum())
 
-        _sub_tab4 = st.tabs(['Kỳ lương', 'Lương', 'Cảnh báo lương thấp', '%GTC theo kỳ',
-                             'Xếp hạng & gửi thông báo', 'Nhận định AI'],
-                            key="tabs_ns")
+        _tabs_ns = ['Lương', 'Cảnh báo lương thấp',
+                    'Năng Suất Nhân viên', 'Nhận định AI']
+        _sub_tab4 = st.tabs(_tabs_ns, key="tabs_ns", default=goto_tab("nang_suat", _tabs_ns))
         with _sub_tab4[0]:
-            section("1. So sánh kỳ lương hiện tại với kỳ trước")
-            def ky_row(label, fn, fmt, d_cur, d_prev, suffix, decimals):
-                """Một dòng so sánh kỳ. Kỳ nào chưa có dữ liệu thì hiện '—' và không tính chênh lệch
-                (trước đây hiện 0 kèm mũi tên đỏ, dễ hiểu nhầm là tụt hẳn về 0)."""
-                has_cur = d_cur is not None and not d_cur.empty
-                has_prev = d_prev is not None and not d_prev.empty
-                v_cur = fn(d_cur) if has_cur else None
-                v_prev = fn(d_prev) if has_prev else None
-                delta = arrow_span(v_cur - v_prev, suffix, decimals) if has_cur and has_prev else "—"
-                return [label, fmt(v_cur) if has_cur else "—", fmt(v_prev) if has_prev else "—", delta]
-
-            rows_ky = [
-                # Đơn giá: giữ 3 chữ số thập phân, không làm tròn về số nguyên.
-                ky_row("Đơn giá trung bình", avg_price, lambda v: f"{v:,.3f} đ", L_cur, L_prev, " đ", 3),
-                # Sản lượng GTC = Đơn GTC + Đơn GTBTT, lấy từ sheet Đơn Giá - Lương.
-                ky_row("Sản lượng GTC", sum_gtc, lambda v: f"{v:,.0f} đơn", L_cur, L_prev, " đơn", 0),
-                ky_row("%GTC", pct_gtc, lambda v: f"{v:,.2f}%", G_cur, G_prev, "%", 2),
-                ky_row("Tổng lương", total_salary, fmt_money, L_cur, L_prev, " đ", 0),
-            ]
-            st.markdown(html_table(["Chỉ tiêu", cur_name, prev_name, "Chênh lệch"], rows_ky),
-                        unsafe_allow_html=True)
-
-            section("2. Biểu đồ đơn giá và tổng lương theo ngày")
-            cK, cL = st.columns(2)
-            with cK:
-                if col_price and not L_range.empty:
-                    g_price = L_range.groupby("Ngày", as_index=False)[col_price].mean()
-                    fig_price = px.line(g_price, x="Ngày", y=col_price, markers=True,
-                                        title="Đơn giá trung bình theo ngày")
-                    fig_price.update_traces(line=dict(color=PRIMARY, width=3),
-                                            marker=dict(size=7, color=PRIMARY),
-                                            mode="lines+markers+text", cliponaxis=False,
-                                            text=point_labels(g_price[col_price], fmt_int),
-                                            textposition="top center",
-                                            textfont=dict(color=PRIMARY, **LABEL_FONT))
-                    fig_price.update_yaxes(title_text="VNĐ")
-                    fig_price.update_xaxes(tickformat="%d/%m")
-                    fig_price.update_layout(height=330, showlegend=False, margin=dict(t=90, b=70))
-                    plot_chart(fig_price, width="stretch")
-                else:
-                    note("Chưa đọc được cột Đơn giá.")
-            with cL:
-                if pay_cols and not L_range.empty:
-                    tmp = L_range.copy()
-                    tmp["Tổng Lương"] = tmp[list(pay_cols.values())].sum(axis=1)
-                    c_gtc_l, c_ltc_l = pick_col(tmp, [["don gtc"]]), pick_col(tmp, [["don ltc"]])
-                    tmp["_g"] = pd.to_numeric(tmp[c_gtc_l], errors="coerce") if c_gtc_l else np.nan
-                    tmp["_l"] = pd.to_numeric(tmp[c_ltc_l], errors="coerce") if c_ltc_l else np.nan
-                    g_pay = tmp.groupby("Ngày", as_index=False).agg(Lương=("Tổng Lương", "sum"),
-                                                                    GTC=("_g", "sum"), LTC=("_l", "sum"))
-                    plot_chart(luong_don_fig(g_pay), width="stretch")
-                else:
-                    note("Chưa đọc được các cột LHH LTC, LHH GTC, LHH GTBTT.")
+            # cả bưu cục (không lọc nhân viên): để biểu đồ tương quan đặt nhân viên đang chọn cạnh đồng nghiệp
+            _ln_bc = DF_LUONG_NGAY if bc_ns == "Tất cả" else DF_LUONG_NGAY[
+                DF_LUONG_NGAY["Bưu Cục"].map(norm) == norm(bc_ns)] if not DF_LUONG_NGAY.empty else DF_LUONG_NGAY
+            luong_tab(cut(filter_staff(DF_LUONG_NGAY, nv_col_ln), a_ns, b_ns), a_ns, b_ns,
+                      bc_ns == "Tất cả", cut(filter_staff(DF_LUONG_NGAY, nv_col_ln), *cung_ky(a_ns, b_ns)),
+                      mot_nv=nv_ns != "Tất cả", LN_bc=cut(_ln_bc, a_ns, b_ns),
+                      nv_chon=nv_ns if nv_ns != "Tất cả" else None)
 
         with _sub_tab4[1]:
-            luong_tab(cut(filter_staff(DF_LUONG_NGAY, nv_col_ln), a_ns, b_ns), a_ns, b_ns,
-                      bc_ns == "Tất cả")
-
-        with _sub_tab4[2]:
             luong_low_warning(cut(filter_staff(DF_LUONG_NGAY, nv_col_ln), a_ns, b_ns), a_ns, b_ns)
 
-        with _sub_tab4[3]:
-            section("3. %GTC theo Ngày, Tuần, Tháng")
-            if col_gan and col_gtc and not G.empty:
-                gm = pd.DataFrame({
-                    "Ngày": G["Ngày"],
-                    "Giá Trị": np.where(G[col_gan] > 0, G[col_gtc] / G[col_gan] * 100, np.nan),
-                    "Trọng Số": G[col_gan],
-                }).dropna(subset=["Ngày"])
-                period_cards(gm, b_ns, "%", True, "wavg", "%GTC")
+        with _sub_tab4[2]:
+            # ── GTC theo ca (sheet Năng suất nhân viên theo ca) và bộ lọc ca cho phần xếp hạng ──
+            CA_DF = safe_load("ns_ca")
+            c_nv_ca = pick_col(CA_DF, [["nhan vien"]])
+            c_tong_ca = pick_col(CA_DF, [["tong don"]], exclude=["gtc"])
+            c_gtc_ca = pick_col(CA_DF, [["tong don gtc"], ["gtc"]], exclude=["%"])
+            co_ca = (not CA_DF.empty and "Ca" in CA_DF.columns and bool(c_nv_ca and c_tong_ca and c_gtc_ca))
+            ca_list = (sorted(CA_DF["Ca"].dropna().astype(str).str.strip().unique()) if co_ca else [])
+            ca_pick = st.radio("Ca", ["Tất cả ca"] + ca_list, horizontal=True, key="rank_ca",
+                               help="Tất cả ca: số liệu cả ngày (sheet Năng suất nhân viên). CA1 / CA2: sheet "
+                                    "Năng suất nhân viên theo ca.") if co_ca else "Tất cả ca"
+            CA_rng = cut(filter_staff(CA_DF, c_nv_ca), a_ns, b_ns) if co_ca else pd.DataFrame()
+            if co_ca and not CA_rng.empty:
+                _ca_all = filter_staff(CA_DF, c_nv_ca)
+                gtc_theo_ca(CA_rng, c_nv_ca, c_tong_ca, c_gtc_ca, fmt_ky(a_ns, b_ns), ca_pick, _ca_all,
+                            min(pd.Timestamp(b_ns), CA_rng["Ngày"].max()))
+            elif co_ca:
+                note("Sheet Năng suất nhân viên theo ca chưa có số liệu trong khoảng ngày đã chọn.")
+            # Bảng xếp hạng: Tất cả ca dùng sheet Năng suất nhân viên như trước; chọn một ca thì dùng sheet theo ca
+            if ca_pick != "Tất cả ca" and not CA_rng.empty:
+                G_rank = CA_rng[CA_rng["Ca"].astype(str).str.strip() == ca_pick].rename(
+                    columns={c_nv_ca: nv_col_gtc, c_tong_ca: col_gan, c_gtc_ca: col_gtc})
             else:
-                gm = pd.DataFrame(columns=["Ngày", "Giá Trị", "Trọng Số"])
-                note("Chưa đọc được cột 'Số đơn gán' hoặc 'Đơn giao tính lương' trong sheet năng suất.")
-
-            section("4. Biểu đồ sản lượng gán, sản lượng GTC và %GTC")
-            if col_gan and col_gtc and not G_range.empty:
-                g_ns = G_range.groupby("Ngày", as_index=False).agg({col_gan: "sum", col_gtc: "sum"})
-                g_ns["r"] = np.where(g_ns[col_gan] > 0, g_ns[col_gtc] / g_ns[col_gan] * 100, 0.0)
-                fig_ns = make_subplots(specs=[[{"secondary_y": True}]])
-                ns_angle = -90 if len(g_ns) > 10 else 0
-                fig_ns.add_trace(go.Bar(x=g_ns["Ngày"], y=g_ns[col_gan], name="Sản lượng gán",
-                                        marker_color=PRIMARY_SOFT, marker_line_width=0,
-                                        hoverinfo="x+y+name", text=point_labels(g_ns[col_gan], num_label), textposition="outside",
-                                        textangle=ns_angle, cliponaxis=False,
-                                        textfont=dict(color=PRIMARY, **LABEL_FONT)), secondary_y=False)
-                fig_ns.add_trace(go.Bar(x=g_ns["Ngày"], y=g_ns[col_gtc], name="Sản lượng GTC",
-                                        marker_color=PRIMARY, marker_line_width=0,
-                                        hoverinfo="x+y+name", text=point_labels(g_ns[col_gtc], num_label), textposition="inside",
-                                        insidetextanchor="end", textangle=ns_angle,
-                                        textfont=dict(color="#FFFFFF", **LABEL_FONT)), secondary_y=False)
-                fig_ns.add_trace(go.Scatter(x=g_ns["Ngày"], y=g_ns["r"], name="% GTC",
-                                            mode="lines+markers+text", line=dict(color=ACCENT, width=3),
-                                            marker=dict(size=7),
-                                            hoverinfo="x+y+name", text=point_labels(g_ns["r"], pct_label), textposition="top center",
-                                            cliponaxis=False, textfont=dict(color=ACCENT, **LABEL_FONT)),
-                                 secondary_y=True)
-                fig_ns.update_layout(barmode="overlay", height=470,
-                                     title="Sản lượng gán · GTC · tỷ lệ")
-                fig_ns.update_yaxes(title_text="Số đơn", secondary_y=False)
-                fig_ns.update_yaxes(title_text="% GTC", secondary_y=True, ticksuffix="%", showgrid=False)
-                band_axes(fig_ns, g_ns[col_gan].max())
-                fig_ns.update_xaxes(tickformat="%d/%m")
-                plot_chart(fig_ns, width="stretch")
-            else:
-                note("Chưa đủ dữ liệu gán và giao để vẽ biểu đồ.")
-
-        with _sub_tab4[4]:
-            if col_gan and col_gtc and nv_col_gtc and not G_range.empty:
-                section("5. Xếp hạng nhân viên theo %GTC")
-                rank = G_range.groupby(nv_col_gtc, as_index=False).agg({col_gan: "sum", col_gtc: "sum"})
+                G_rank = G_range
+            ca_txt = "" if ca_pick == "Tất cả ca" else f" · {ca_pick}"
+            if col_gan and col_gtc and nv_col_gtc and not G_rank.empty:
+                section(f"Xếp hạng nhân viên theo %GTC{ca_txt}")
+                rank = G_rank.groupby(nv_col_gtc, as_index=False).agg({col_gan: "sum", col_gtc: "sum"})
                 _nghi = rank[nv_col_gtc].map(staff_id).isin(nghi_viec(b_ns))
                 inactive_note(list(rank.loc[_nghi, nv_col_gtc].map(staff_label)))
                 rank = rank[~_nghi]
-                # Người có quá ít đơn gán dễ đạt %GTC rất cao (49 đơn giao 47 = 95,9%) nên không đưa vào xếp hạng:
-                # cần tối thiểu RANK_MIN_GAN_PCT% số đơn gán của người đứng giữa.
+                # Xếp hạng mọi nhân viên có đơn gán (kể cả người ít đơn). _san (RANK_MIN_GAN_PCT% số đơn gán của người
+                # đứng giữa) chỉ còn dùng cho nhãn Bứt phá: kỳ trước phải đủ chừng đó đơn mới so sánh.
                 _gan = pd.to_numeric(rank[col_gan], errors="coerce").fillna(0)
                 _san = float(_gan[_gan > 0].median()) * RANK_MIN_GAN_PCT / 100 if (_gan > 0).any() else 0.0
-                _it = _gan < _san
-                if _it.any():
-                    with st.expander(f"Không xếp hạng {int(_it.sum())} nhân viên có dưới {_san:,.0f} đơn gán "
-                                     f"({RANK_MIN_GAN_PCT}% số đơn gán của người đứng giữa)"):
-                        st.markdown("\n".join(f"- {esc(staff_label(n))}: {g:,.0f} đơn gán"
-                                              for n, g in zip(rank.loc[_it, nv_col_gtc], _gan[_it])))
-                rank = rank[~_it]
+                rank = rank[_gan > 0]
                 rank["%GTC"] = np.where(rank[col_gan] > 0, rank[col_gtc] / rank[col_gan] * 100, 0.0)
                 rank = rank.sort_values("%GTC", ascending=False).reset_index(drop=True)
                 medals = ["🥇", "🥈", "🥉"]
                 rank.insert(0, "Hạng", [f"{medals[i]} {i+1}" if i < 3 else str(i + 1)
                                         for i in range(len(rank))])
-                rank["Mục tiêu (≥80%)"] = np.where(rank["%GTC"] >= 80, "Đạt", "Chưa")
-                st.dataframe(rank, width="stretch", hide_index=True,
-                             column_config={
-                                 col_gan: st.column_config.NumberColumn("Đơn gán", format="%,d"),
-                                 col_gtc: st.column_config.NumberColumn("Đơn GTC", format="%,d"),
-                                 "%GTC": st.column_config.ProgressColumn("%GTC", format="%.2f%%",
-                                                                         min_value=0, max_value=100)})
+                rank["Đánh giá"] = [xep_loai(v)[0] for v in rank["%GTC"]]
+                # ⬆ Bứt phá: BUT_PHA_TOP người tăng %GTC nhiều nhất so với kỳ liền trước cùng số ngày (cùng ca đang lọc).
+                # Cả kỳ này và kỳ trước phải đủ _san đơn gán, để không so trên một nền quá nhỏ.
+                _n_ngay = (pd.Timestamp(b_ns) - pd.Timestamp(a_ns)).days + 1
+                _pb = pd.Timestamp(a_ns) - pd.Timedelta(days=1)
+                _pa = _pb - pd.Timedelta(days=_n_ngay - 1)
+                if ca_pick != "Tất cả ca" and co_ca:
+                    _G_truoc = cut(filter_staff(CA_DF, c_nv_ca), _pa, _pb)
+                    _G_truoc = (_G_truoc[_G_truoc["Ca"].astype(str).str.strip() == ca_pick].rename(
+                        columns={c_nv_ca: nv_col_gtc, c_tong_ca: col_gan, c_gtc_ca: col_gtc})
+                        if not _G_truoc.empty else _G_truoc)
+                else:
+                    _G_truoc = cut(G, _pa, _pb)
+                rank["but_pha"] = np.nan
+                if not _G_truoc.empty and not rank.empty:
+                    _tr = _G_truoc.groupby(nv_col_gtc)[[col_gan, col_gtc]].sum()
+                    _tr.index = _tr.index.map(staff_id)
+                    _tr = _tr.groupby(level=0).sum()
+                    _tr = _tr[_tr[col_gan] >= max(_san, 1)]
+                    _pct_tr = rank[nv_col_gtc].map(staff_id).map(_tr[col_gtc] / _tr[col_gan] * 100)
+                    _tang = (rank["%GTC"] - _pct_tr).where(lambda x: x > 0)
+                    _tang = _tang.where(pd.to_numeric(rank[col_gan], errors="coerce").fillna(0) >= _san)  # kỳ này cũng đủ đơn
+                    _top = _tang.nlargest(BUT_PHA_TOP).index
+                    rank.loc[_top, "but_pha"] = _tang[_top]
+                # Cột theo ca + cột tổng (sheet Năng suất nhân viên theo ca; tổng = cộng các ca), cho mọi người
+                # trong bảng xếp hạng: dùng chung cho bảng trên trang và ảnh bảng xếp hạng.
+                ca_full = pd.DataFrame()
+                if co_ca and not CA_rng.empty:
+                    _c = CA_rng.assign(MaNV=CA_rng[c_nv_ca].map(staff_id), _ca=CA_rng["Ca"].astype(str).str.strip(),
+                                       _t=pd.to_numeric(CA_rng[c_tong_ca], errors="coerce").fillna(0),
+                                       _g=pd.to_numeric(CA_rng[c_gtc_ca], errors="coerce").fillna(0))
+                    _p = _c.groupby(["MaNV", "_ca"])[["_t", "_g"]].sum()
+                    ca_full = pd.DataFrame({"Hạng": range(1, len(rank) + 1),
+                                            "Nhân viên": rank[nv_col_gtc].astype(str).map(staff_label),
+                                            "MaNV": rank[nv_col_gtc].map(staff_id)})
+                    for _ca in ca_list:
+                        _x = (_p.xs(_ca, level="_ca") if _ca in _p.index.get_level_values("_ca")
+                              else pd.DataFrame(columns=["_t", "_g"]))
+                        ca_full[f"{_ca}_gan"] = ca_full["MaNV"].map(_x["_t"])
+                        ca_full[f"{_ca}_gtc"] = ca_full["MaNV"].map(_x["_g"])
+                        ca_full[f"{_ca}_pct"] = (ca_full[f"{_ca}_gtc"]
+                                                 / ca_full[f"{_ca}_gan"].where(ca_full[f"{_ca}_gan"] > 0) * 100)
+                    _tg = _c.groupby("MaNV")[["_t", "_g"]].sum()
+                    ca_full["T_gan"] = ca_full["MaNV"].map(_tg["_t"]).fillna(0)
+                    ca_full["T_gtc"] = ca_full["MaNV"].map(_tg["_g"]).fillna(0)
+                    ca_full["T_pct"] = (ca_full["T_gtc"] / ca_full["T_gan"].where(ca_full["T_gan"] > 0) * 100).fillna(0)
+                    ca_full["dat_pct"] = rank["%GTC"].to_numpy()      # %GTC dùng để xếp hạng (ca đang lọc / cả ngày)
+                    ca_full["but_pha"] = rank["but_pha"].to_numpy()
+                if not ca_full.empty:
+                    bang = pd.DataFrame({"Hạng": rank["Hạng"], "Nhân viên": [
+                        f"{t}  ⬆ Bứt phá +{v:.1f}" if pd.notna(v) else t
+                        for t, v in zip(ca_full["Nhân viên"], ca_full["but_pha"])]})
+                    bang["Đánh giá"] = ["● " + v for v in rank["Đánh giá"]]
+                    cfg = {"Hạng": st.column_config.TextColumn("Hạng", pinned=True, width="small"),
+                           "Nhân viên": st.column_config.TextColumn("Nhân viên", pinned=True, width="medium"),
+                           "Đánh giá": st.column_config.TextColumn("Đánh giá", pinned=True, width="small")}
+                    _dinh_dang = {}
+                    for _ca in ca_list + ["T"]:
+                        ten_n = "Tổng" if _ca == "T" else _ca
+                        bang[f"{ten_n} · Gán"] = ca_full[f"{_ca}_gan"]
+                        bang[f"{ten_n} · GTC"] = ca_full[f"{_ca}_gtc"]
+                        bang[f"{ten_n} · %GTC"] = ca_full[f"{_ca}_pct"]
+                        _dinh_dang.update({f"{ten_n} · Gán": fmt_int, f"{ten_n} · GTC": fmt_int,
+                                           f"{ten_n} · %GTC": "{:.2f}%" if _ca == "T" else "{:.1f}%"})
+                    _mau_xl = {ten: mau for _, ten, mau in XEP_LOAI}
+                    _sty = (bang.style.format(_dinh_dang, na_rep="–")
+                            .map(lambda v: f"color: {_mau_xl.get(str(v)[2:], '')}; font-weight: 700",
+                                 subset=["Đánh giá"])
+                            .map(lambda v: f"color: {xep_loai(v)[1]}; font-weight: 700" if pd.notna(v) else "",
+                                 subset=["Tổng · %GTC"])
+                            .map(lambda v: "color: #C2255C; font-weight: 600" if "⬆" in str(v) else "",
+                                 subset=["Nhân viên"]))
+                    st.dataframe(_sty, width="stretch", hide_index=True, column_config=cfg,
+                                 height=min(38 + 35 * len(bang) + 3, 720))
+                    st.caption(f"Xếp theo {'tổng các ca' if ca_pick == 'Tất cả ca' else ca_pick}. Cột theo ca và "
+                               "Tổng lấy từ sheet Năng suất nhân viên theo ca (Tổng = cộng các ca); ô – là không "
+                               "làm ca đó. Đánh giá theo %GTC dùng để xếp hạng: ● Xuất sắc ≥ 90% · "
+                               "● Đạt 80–90% · ● Cố lên 70–80% · ● Cảnh báo < 70%. ⬆ Bứt phá: "
+                               f"{BUT_PHA_TOP} người tăng %GTC nhiều nhất (điểm %) so với {_n_ngay} ngày liền trước "
+                               f"({_pa:%d/%m} – {_pb:%d/%m}).")
+                else:
+                    st.dataframe(rank, width="stretch", hide_index=True,
+                                 column_config={
+                                     col_gan: st.column_config.NumberColumn("Đơn gán", format="%,d"),
+                                     col_gtc: st.column_config.NumberColumn("Đơn GTC", format="%,d"),
+                                     "%GTC": st.column_config.ProgressColumn("%GTC", format="%.2f%%",
+                                                                             min_value=0, max_value=100)})
                 bt1, bt2, bt3 = st.columns([1.3, 1, 1], vertical_alignment="bottom")
                 with bt1:
                     n_pick = st.selectbox("Số nhân viên trong ảnh",
@@ -5262,16 +6625,26 @@ if PAGE == "nang_suat":
                     "Đơn GTC": pd.to_numeric(rank[col_gtc], errors="coerce").fillna(0),
                     "%GTC": rank["%GTC"],
                 }).head(top_n)
+                ca_anh = ca_full.head(top_n) if not ca_full.empty else pd.DataFrame()
+
                 def png() -> bytes:
                     """Vẽ ảnh bảng xếp hạng — chỉ chạy khi cần (bấm tải, xem trước hoặc gửi), không vẽ mỗi lần mở tab."""
+                    if not ca_anh.empty:
+                        return render_rank_image_ca(
+                            ca_anh, ca_list, "BẢNG XẾP HẠNG NHÂN VIÊN THEO %GTC" + ca_txt.upper(),
+                            f"{a_ns:%d/%m/%Y} – {b_ns:%d/%m/%Y}  ·  Bưu cục: {bc_ns}  ·  xếp theo "
+                            + ("tổng các ca" if ca_pick == "Tất cả ca" else ca_pick),
+                            "Đánh giá: Xuất sắc ≥ 90% · Đạt 80–90% · Cố lên 70–80% · Cảnh báo < 70%  ·  Bứt phá: tăng "
+                            f"%GTC nhiều nhất so với {_n_ngay} ngày trước  ·  {len(ca_anh)}/{len(rank)} nhân viên  ·  "
+                            f"Dữ liệu đến {REF_DATE:%d/%m/%Y}", None if ca_pick == "Tất cả ca" else ca_pick)
                     return render_rank_image(
-                        img_rows, "BẢNG XẾP HẠNG NHÂN VIÊN THEO %GTC",
-                        f"{a_ns:%d/%m/%Y} – {b_ns:%d/%m/%Y}  ·  Bưu cục: {bc_ns}",
+                        img_rows, "BẢNG XẾP HẠNG NHÂN VIÊN THEO %GTC" + ca_txt.replace(" · ", " · ").upper(),
+                        f"{a_ns:%d/%m/%Y} – {b_ns:%d/%m/%Y}  ·  Bưu cục: {bc_ns}" + ca_txt,
                         f"Mục tiêu: %GTC ≥ 80%  ·  {len(img_rows)}/{len(rank)} nhân viên  ·  "
                         f"Dữ liệu đến {REF_DATE:%d/%m/%Y}")
                 with bt2:
                     st.download_button("TẢI ẢNH BẢNG XẾP HẠNG", png,
-                                       f"xep_hang_gtc_{b_ns:%Y%m%d}.png", "image/png",
+                                       f"xep_hang_gtc{ca_txt.replace(' · ', '_').lower()}_{b_ns:%Y%m%d}.png", "image/png",
                                        key="dl_rank_img", width="stretch", on_click="ignore")
                 with bt3:
                     dang_xem = st.session_state.get("show_rank_preview", False)
@@ -5287,7 +6660,7 @@ if PAGE == "nang_suat":
                 st.markdown("**Thông báo xếp hạng gửi nhân viên (Telegram / GTalk)**")
                 st.session_state.setdefault("rank_msg", "")
                 ky_txt = f"{a_ns:%d/%m/%Y} – {b_ns:%d/%m/%Y}"
-                ctx_sig = f"{ky_txt}|{bc_ns}|{nv_ns}|{len(rank)}"
+                ctx_sig = f"{ky_txt}|{bc_ns}|{nv_ns}|{ca_pick}|{len(rank)}"
                 n_dat_rank = int((rank["%GTC"] >= 80).sum())
 
                 tn1, tn2 = st.columns([1.3, 2], vertical_alignment="bottom")
@@ -5298,12 +6671,13 @@ if PAGE == "nang_suat":
                 if viet:
                     top_txt = "\n".join(
                         f"  {i}. {staff_label(r[nv_col_gtc])} — %GTC {r['%GTC']:.2f}% "
-                        f"({int(r[col_gtc]):,} GTC / {int(r[col_gan]):,} gán)"
+                        f"({fmt_int(int(r[col_gtc]))} GTC / {fmt_int(int(r[col_gan]))} gán)"
                         for i, (_, r) in enumerate(rank.head(3).iterrows(), start=1))
                     with st.spinner("AI đang soạn thông báo..."):
                         tg_mo_ta, tg_tiep = describe_period(a_ns, b_ns)
                         ok_ai, ai_text = ask_ai_checked(rank_notice_prompt(
-                            tone, tg_mo_ta, tg_tiep, "toàn bộ các bưu cục" if bc_ns == "Tất cả" else f"bưu cục {bc_ns}",
+                            tone, tg_mo_ta, tg_tiep, ("toàn bộ các bưu cục" if bc_ns == "Tất cả" else f"bưu cục {bc_ns}")
+                            + ("" if ca_pick == "Tất cả ca" else f", riêng {ca_pick}"),
                             top_txt, len(rank), n_dat_rank), quick=True)
                     if ok_ai:
                         st.session_state["rank_msg"] = format_rank_notice(clean_tele_text(ai_text))
@@ -5312,9 +6686,11 @@ if PAGE == "nang_suat":
                         st.error(ai_text)
 
                 notice_send_panel("rank", ctx_sig, "AI VIẾT THÔNG BÁO XẾP HẠNG", bc_ns, png,
-                                  f"xep_hang_gtc_{b_ns:%Y%m%d}.png")
+                                  f"xep_hang_gtc{ca_txt.replace(' · ', '_').lower()}_{b_ns:%Y%m%d}.png")
+            elif ca_pick != "Tất cả ca":
+                note(f"Không có số liệu {ca_pick} trong khoảng ngày đã chọn để xếp hạng.")
 
-        with _sub_tab4[5]:
+        with _sub_tab4[3]:
             ai_advisor(
                 "ns", "Năng suất & Lương",
                 f"""Bưu cục: {bc_ns}. Nhân viên: {nv_ns}.
@@ -5323,7 +6699,7 @@ Kỳ liền trước: {prev_name} (dữ liệu {prev_a:%d/%m/%Y} – {prev_b:%d/
 
 SO SÁNH HAI KỲ:
 - Đơn giá trung bình: {avg_price(L_cur):,.3f} đ / kỳ trước {avg_price(L_prev):,.3f} đ
-- Sản lượng GTC (Đơn GTC + Đơn GTBTT): {sum_gtc(L_cur):,.0f} đơn / kỳ trước {sum_gtc(L_prev):,.0f} đơn
+- Sản lượng GTC (Đơn GTC + Đơn GTBTT): {fmt_int(sum_gtc(L_cur))} đơn / kỳ trước {fmt_int(sum_gtc(L_prev))} đơn
 - %GTC: {pct_gtc(G_cur):.2f}% / kỳ trước {pct_gtc(G_prev):.2f}%
 - Tổng lương: {fmt_money(total_salary(L_cur))} / kỳ trước {fmt_money(total_salary(L_prev))}
 
@@ -5345,6 +6721,14 @@ def tham_nien_staff(LN: pd.DataFrame, a, b) -> pd.DataFrame:
     if d.empty:
         return pd.DataFrame(columns=cols)
     d = d.assign(MaNV=d[c_nv].map(staff_id), _vao=parse_dates(d[c_vao])).sort_values("Ngày")
+    # người từ 5 ngày liên tục không phát sinh lương tính tới b: coi như đã nghỉ, không tính còn làm
+    nghi = nghi_viec(b)
+    bo = sorted({nghi[m] for m in d["MaNV"].unique() if m in nghi})
+    d = d[~d["MaNV"].isin(nghi)]
+    if d.empty:
+        out = pd.DataFrame(columns=cols)
+        out.attrs["bo"] = bo
+        return out
     g = d.groupby("MaNV").agg(**{"Nhân viên": (c_nv, "last"), "Bưu Cục": ("Bưu Cục", "last"),
                                  "Vào làm": ("_vao", "first")}).reset_index()
     g = g[g["Vào làm"].notna()]
@@ -5353,7 +6737,9 @@ def tham_nien_staff(LN: pd.DataFrame, a, b) -> pd.DataFrame:
     # "Trên 3 tháng": tính tới ngày cuối của kỳ đã làm đủ 3 tháng lịch (vd. vào 10/08 -> đủ từ 10/11).
     g["Trên 3 tháng"] = g["Vào làm"] + pd.DateOffset(months=3) <= moc
     g["Nhân viên"] = g["Nhân viên"].map(staff_label)
-    return g[cols]
+    out = g[cols].copy()
+    out.attrs["bo"] = bo
+    return out
 
 
 # 3 nhóm đơn hàng lỗi (Hư hỏng / Mất hàng / Backlog). Sheet có 2 bảng cạnh nhau:
@@ -5443,6 +6829,8 @@ def kpi_cty_bang(thang: int) -> pd.DataFrame:
         return (truoc or sorted(ung, key=thang_cua))[-1]
 
     out = pd.DataFrame({"Bưu Cục": df[c_kho].astype(str).str.strip().map(lambda v: _BC_CANON.get(norm(v), v))})
+    c_gtc = cot(["gtc"])
+    m_dung = re.findall(r"\bt ?(\d{1,2})\b", norm(c_gtc)) if c_gtc else []
     for k, keys in {"gtc": ["gtc"], "lost": ["lost"], "tra": ["fd"], "tham_nien": ["tham nien"]}.items():
         c = cot(keys)
         out[k] = pd.to_numeric(df[c], errors="coerce") if c else np.nan
@@ -5450,52 +6838,9 @@ def kpi_cty_bang(thang: int) -> pd.DataFrame:
     out = out[~out["Bưu Cục"].map(is_total_row) & (out["Bưu Cục"] != "nan")]
     if USER_BC:
         out = out[out["Bưu Cục"].map(norm) == norm(USER_BC)]
-    return out.reset_index(drop=True)
-
-
-def bc_kpi_bar(g: pd.DataFrame, title: str, hib: bool, ky: str, fmt=lambda v: f"{v:,.2f}%",
-               x_suffix: str = "%", tong_col: str | None = None, don_vi: str = "") -> None:
-    """Thanh ngang theo bưu cục, mỗi bưu cục một KPI riêng: tô xanh nếu đạt, đỏ nếu chưa; vạch KPI riêng
-    từng bưu cục và nhãn 'KPI x'. `g`: Bưu Cục | v | kpi.
-    `tong_col`: cột tổng (vd. tổng số NV) vẽ thành thanh xám phía sau, nhãn ghi 'v/tổng đơn_vị'."""
-    g = g.dropna(subset=["v"]).sort_values("v")
-    if g.empty:
-        note(f"Chưa có số liệu: {title}")
-        return
-    ok = [(v >= k) == hib if pd.notna(k) else None for v, k in zip(g["v"], g["kpi"])]
-    fig = go.Figure()
-    if tong_col:
-        fig.add_trace(go.Bar(x=g[tong_col], y=g["Bưu Cục"], orientation="h", marker_color="#E9ECEF",
-                             name="Tổng", hovertemplate="%{y}<br>Tổng %{x:,.0f} " + don_vi + "<extra></extra>"))
-    nhan = ([f"{fmt(v)}/{fmt(t)} {don_vi}".strip() for v, t in zip(g["v"], g[tong_col])] if tong_col
-            else [fmt(v) for v in g["v"]])
-    # Số thực tế ghi TRONG cột, sát gốc (chữ trắng) để không đè lên vạch / nhãn KPI; cột quá ngắn (hoặc = 0)
-    # thì ghi ngay sau đầu cột, chữ nằm ngang.
-    x_ref = float(max(g["v"].max(), g["kpi"].max() if g["kpi"].notna().any() else 0,
-                      g[tong_col].max() if tong_col else 0)) or 1.0
-    trong = [v / x_ref >= 0.2 for v in g["v"]]
-    mau = [PRIMARY if o is None else (SUCCESS if o else DANGER) for o in ok]
-    fig.add_trace(go.Bar(x=g["v"], y=g["Bưu Cục"], orientation="h", name="Thực tế", marker_color=mau,
-                         text=nhan, textposition=["inside" if t_ else "outside" for t_ in trong],
-                         insidetextanchor="start", textangle=0, cliponaxis=False,
-                         textfont=dict(color=["#FFFFFF" if t_ else m for t_, m in zip(trong, mau)], size=13),
-                         hovertemplate="%{y}<br>Thực tế %{text}<extra></extra>"))
-    if tong_col:
-        fig.update_layout(barmode="overlay")
-    co_kpi = g[g["kpi"].notna()]
-    if not co_kpi.empty:
-        fig.add_trace(go.Scatter(x=co_kpi["kpi"], y=co_kpi["Bưu Cục"], mode="markers+text", name="KPI",
-                                 marker=dict(symbol="line-ns", size=34, line=dict(width=3, color=TEXT)),
-                                 text=[f"<b>KPI {fmt(k)}</b>" for k in co_kpi["kpi"]], textposition="top center",
-                                 textfont=dict(size=12, color=TEXT), hoverinfo="skip"))
-    x_max = float(max(g["v"].max(), co_kpi["kpi"].max() if not co_kpi.empty else 0,
-                      g[tong_col].max() if tong_col else 0))
-    fig.update_xaxes(range=[0, x_max * 1.25 or 1], ticksuffix=x_suffix)
-    if not x_suffix:     # số người: vạch trục là số nguyên
-        fig.update_xaxes(tickformat=",d", dtick=max(1, round(x_max / 6)))
-    fig.update_layout(title=title, showlegend=False, height=max(300, 120 * len(g) + 130),
-                      margin=dict(l=20, r=60, t=90, b=60), bargap=0.5)
-    plot_chart(fig, ky=ky, width="stretch")
+    out = out.reset_index(drop=True)
+    out.attrs["thang"] = int(m_dung[-1]) if m_dung else thang     # tháng của cột KPI thực sự dùng
+    return out
 
 
 def don_loi_section(bc: str, a, b, t: pd.DataFrame, ky: str, ld: dict) -> None:
@@ -5517,7 +6862,8 @@ def don_loi_section(bc: str, a, b, t: pd.DataFrame, ky: str, ld: dict) -> None:
         x = ds[ds["Nhóm lỗi"].map(norm) == norm(nhom)] if not ds.empty else ds
         with col:
             st.markdown(metric_card(f"{nhom} (đơn)", fmt_int(len(x)), None, "đơn", False,
-                                    sub=f"giá trị {fmt_money(x['Giá trị (đ)'].sum()) if len(x) else '0 đ'}", ky=ky),
+                                    sub=f"giá trị sau điều chỉnh {fmt_money(x['Giá trị (đ)'].sum()) if len(x) else '0 đ'}",
+                                    ky=f"{ky} · theo ngày kết luận"),
                         unsafe_allow_html=True)
     g1, g2 = st.columns([1, 1.3])
     with g1:
@@ -5535,6 +6881,15 @@ def don_loi_section(bc: str, a, b, t: pd.DataFrame, ky: str, ld: dict) -> None:
 
 
 def kpi_cong_ty(bc: str, a, b) -> None:
+    """Tab KPI công ty: mọi ô số / biểu đồ trong tab ghi "KPI công ty" (không phải KPI vận hành)."""
+    _KPI_TEN[0] = "KPI công ty"
+    try:
+        _kpi_cong_ty(bc, a, b)
+    finally:
+        _KPI_TEN[0] = "KPI vận hành"
+
+
+def _kpi_cong_ty(bc: str, a, b) -> None:
     """Tab KPI công ty (KPI theo sheet KPI công ty, mỗi bưu cục một mức):
     %GTC Sameday (hàng mới ca 1 + ca 2), %FD (tỷ lệ trả hàng), số NV thâm niên trên 3 tháng.
     Lost Rate / 3 nhóm đơn lỗi chưa có số liệu thực tế: ghi chờ bổ sung."""
@@ -5542,6 +6897,8 @@ def kpi_cong_ty(bc: str, a, b) -> None:
     ky = fmt_ky(a, b)
     section(f"KPI công ty · {ky}")
     kpi = kpi_cty_bang(b.month)
+    if kpi.attrs.get("thang", b.month) != b.month:
+        st.caption(f"Sheet KPI công ty chưa có KPI tháng {b.month}, đang so với KPI tháng {kpi.attrs['thang']}.")
     kpi_of = {norm(r["Bưu Cục"]): r for _, r in kpi.iterrows()}
     ds_bc = [x for x in ALL_BC if x != "Tất cả"] if bc == "Tất cả" else [bc]
 
@@ -5590,14 +6947,16 @@ def kpi_cong_ty(bc: str, a, b) -> None:
         k_tn = None if pd.isna(r["k_tn"]) else float(r["k_tn"])
         w_ca_txt = fmt_int(r["w_ca"])
 
-    def card(name, value, target, hib, unit, sub, spark, fmtv):
+    def card(name, value, target, hib, unit, sub, spark, fmtv, dich=""):
         val = fmtv(value) if value is not None else NO_DATA
+        sub = (sub + " · " if sub and dich else sub) + dich
         if target is not None and value is not None:
-            moc = f"KPI {'≥' if hib else '≤'} {fmtv(target)}"
-            html = metric_card(name, val, value - target, unit, hib, True, sub=f"so với {moc} · {sub}".rstrip(" ·"),
-                               ky=ky, spark=spark)
+            # viền + màu số theo đạt/chưa KPI, dòng "KPI ≥ x · thiếu y" do metric_card ghi
+            html = metric_card(name, val, None, unit, hib, sub=sub, ky=ky, spark=spark, target=target, actual=value)
         else:
-            html = metric_card(name, val, None, unit, hib, sub=(sub + " · " if sub else "") + "chưa có KPI",
+            # có KPI mà chưa có số thực tế (vd. sheet chưa ghi tháng đó) thì ghi đúng lý do, không ghi "chưa có KPI"
+            thieu = "chưa có số liệu thực tế" if value is None else "chưa có KPI"
+            html = metric_card(name, val, None, unit, hib, sub=(sub + " · " if sub else "") + thieu,
                                ky=ky, spark=spark)
         st.markdown(html, unsafe_allow_html=True)
 
@@ -5615,9 +6974,10 @@ def kpi_cong_ty(bc: str, a, b) -> None:
     c1, c2, c3, c4 = st.columns(4)
     with c1:
         card("%GTC Sameday (ca 1 + ca 2)", v_gtc, k_gtc, True, "%", f"{w_ca_txt} đơn hàng mới",
-             spark_of(is_ca12(scope(M_CA, bc)), b), pct)
+             spark_of(is_ca12(scope(M_CA, bc)), b), pct, ve_dich(is_ca12(scope(M_CA, bc)), b, k_gtc, True, a))
     with c2:
-        card("%FD · tỷ lệ trả hàng", v_tra, k_tra, False, "%", "càng thấp càng tốt", spark_of(scope(M_TRA, bc), b), pct)
+        card("%FD · tỷ lệ trả hàng", v_tra, k_tra, False, "%", "càng thấp càng tốt", spark_of(scope(M_TRA, bc), b), pct,
+             ve_dich(scope(M_TRA, bc), b, k_tra, False, a))
     with c3:
         card("NV thâm niên trên 3 tháng (người)", v_tn if n_tn else None, k_tn, True, "người",
              f"trên tổng {fmt_int(n_tn)} NV có làm trong kỳ" if n_tn else "", None, fmt_int)
@@ -5628,7 +6988,7 @@ def kpi_cong_ty(bc: str, a, b) -> None:
             ngay_co = sorted(ld["ngay"].loc[ld["ngay"]["Ngày"] <= b, "Ngày"].unique())[-SPARK_DAYS:]
             sp_loi = [(n, loi_ty_le(ld["ngay"], ds_bc, n, n)[0]) for n in ngay_co]
         card("Tỷ lệ 3 nhóm đơn lỗi (Lost Rate)", v_loi, k_loi, False, "%",
-             f"{n_loi} đơn lỗi · {fmt_money(gt_loi)}" if v_loi is not None else "", sp_loi, pct3)
+             f"{n_loi} đơn lỗi · giá trị ban đầu {fmt_money(gt_loi)}" if v_loi is not None else "", sp_loi, pct3)
 
     g1, g2 = st.columns(2)
     with g1:
@@ -5639,29 +6999,75 @@ def kpi_cong_ty(bc: str, a, b) -> None:
     with g3:
         line_chart(sl(is_ca12(scope(M_CA, bc)), a, b), "Diễn biến %GTC Sameday", PRIMARY, "%", k_gtc)
     with g4:
-        line_chart(sl(scope(M_TRA, bc), a, b), "Diễn biến %FD (trả hàng)", DANGER, "%", k_tra)
+        line_chart(sl(scope(M_TRA, bc), a, b), "Diễn biến %FD (trả hàng)", DANGER, "%", k_tra, hib=False)
 
     don_loi_section(bc, a, b, t, ky, ld)
 
     section("Thâm niên nhân viên trên 3 tháng")
+    inactive_note(ln_all.attrs.get("bo", []))
     if ln_all.empty:
         note("Chưa đọc được ngày vào làm của nhân viên (sheet Lương).")
         return
+    # ── Dự báo đến cuối tháng: NV đang làm chưa đủ 3 tháng mà tới cuối tháng sẽ đủ ──
+    cuoi_thang = (b + pd.offsets.MonthEnd(0)).normalize()
+    tn_xem = ln_all if bc == "Tất cả" else ln_all[ln_all["Bưu Cục"].map(norm) == norm(bc)]
+    sap = tn_xem[~tn_xem["Trên 3 tháng"] & (tn_xem["Vào làm"] + pd.DateOffset(months=3) <= cuoi_thang)]
+    du_bao_tn = v_tn + len(sap)
+    ky_db = f"Đến {cuoi_thang:%d/%m/%Y}"
+    d1, d2, d3 = st.columns(3)
+    with d1:
+        st.markdown(metric_card("Đủ 3 tháng hiện tại (người)", fmt_int(v_tn), None, "người", True,
+                                sub=f"tính đến {b:%d/%m/%Y} · trên {fmt_int(n_tn)} NV có làm", ky=ky,
+                                target=k_tn, actual=v_tn if k_tn is not None else None), unsafe_allow_html=True)
+    with d2:
+        ten_sap = ", ".join(f"{x.split(' · ')[-1]} ({d:%d/%m})" for x, d in
+                            zip(sap.sort_values("Vào làm")["Nhân viên"],
+                                sap.sort_values("Vào làm")["Vào làm"] + pd.DateOffset(months=3)))
+        st.markdown(metric_card("Sắp đủ 3 tháng trong tháng (người)", f"+{fmt_int(len(sap))}", None, "người", True,
+                                sub=(ten_sap or "không có ai đủ 3 tháng trước cuối tháng"), ky=ky_db),
+                    unsafe_allow_html=True)
+    with d3:
+        # từng bưu cục: hiện tại + sắp đủ so với KPI bưu cục
+        tung_bc = []
+        if bc == "Tất cả":
+            for _, r in t.iterrows():
+                if pd.isna(r["tn"]):
+                    continue
+                n_sap = int((sap["Bưu Cục"].map(norm) == norm(r["Bưu Cục"])).sum())
+                db_bc = int(r["tn"]) + n_sap
+                dat = "" if pd.isna(r["k_tn"]) else (" ✓" if db_bc >= r["k_tn"] else f" (KPI {fmt_int(r['k_tn'])})")
+                tung_bc.append(f"{str(r['Bưu Cục']).replace('(QBI) ', '')} {db_bc}{dat}")
+        st.markdown(metric_card("Dự báo cuối tháng (người)", fmt_int(du_bao_tn), None, "người", True,
+                                sub=(" · ".join(tung_bc) + " — " if tung_bc else "")
+                                + "nếu nhân viên đang làm tiếp tục làm đến cuối tháng", ky=ky_db, accent=True,
+                                target=k_tn, actual=du_bao_tn if k_tn is not None else None),
+                    unsafe_allow_html=True)
     t1, t2 = st.columns([1, 1.3])
     with t1:
         bc_kpi_bar(t.rename(columns={"tn": "v", "k_tn": "kpi"}), "Số NV thâm niên trên 3 tháng theo bưu cục", True,
                    f"Tính đến {b:%d/%m/%Y} · thanh xám: tổng NV có làm trong kỳ",
-                   fmt=lambda v: f"{v:,.0f}", x_suffix="", tong_col="tn_n", don_vi="người")
+                   fmt=lambda v: f"{fmt_int(v)}", x_suffix="", tong_col="tn_n", don_vi="người")
     with t2:
         tn = ln_all if bc == "Tất cả" else ln_all[ln_all["Bưu Cục"].map(norm) == norm(bc)]
-        moi = tn[~tn["Trên 3 tháng"]].sort_values("Vào làm", ascending=False)
+        moi = tn[~tn["Trên 3 tháng"]].copy()
         st.markdown(f"**Nhân viên chưa đủ 3 tháng ({len(moi)} người)**")
         if moi.empty:
             note("Mọi nhân viên đều đã làm trên 3 tháng.")
         else:
-            st.dataframe(moi[["Nhân viên", "Bưu Cục", "Vào làm", "Tháng"]], hide_index=True, width="stretch",
+            moi["Số ngày đã làm"] = (b.normalize() - moi["Vào làm"]).dt.days
+            moi["Ngày đủ 3 tháng"] = moi["Vào làm"] + pd.DateOffset(months=3)
+            moi["Còn (ngày)"] = (moi["Ngày đủ 3 tháng"] - b.normalize()).dt.days
+            moi["Đủ trong tháng"] = np.where(moi["Ngày đủ 3 tháng"] <= cuoi_thang, "✓ đủ trước "
+                                            f"{cuoi_thang:%d/%m}", "")
+            moi = moi.sort_values("Ngày đủ 3 tháng")
+            st.dataframe(moi[["Nhân viên", "Bưu Cục", "Vào làm", "Số ngày đã làm", "Ngày đủ 3 tháng", "Còn (ngày)",
+                              "Đủ trong tháng"]], hide_index=True, width="stretch",
                          column_config={"Vào làm": st.column_config.DateColumn(format="DD/MM/YYYY"),
-                                        "Tháng": st.column_config.NumberColumn("Số tháng", format="%.1f")})
+                                        "Ngày đủ 3 tháng": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                                        "Số ngày đã làm": st.column_config.NumberColumn(format="%d ngày"),
+                                        "Còn (ngày)": st.column_config.NumberColumn(format="%d ngày")})
+            st.caption(f"Số ngày đã làm tính từ ngày vào làm đến {b:%d/%m/%Y}. Đủ 3 tháng = cùng ngày của 3 tháng "
+                       "sau ngày vào làm (vào 18/11 thì đủ từ 18/02).")
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -5675,7 +7081,7 @@ if PAGE == "kpi":
         with q2:
             # Mặc định: từ ngày đầu tháng hiện tại đến ngày hiện tại (giờ Việt Nam)
             a_kpi, b_kpi = date_range_picker(
-                "Khoảng ngày (tháng này)", TODAY_VN.replace(day=1), TODAY_VN, "date_kpi")
+                "Khoảng ngày (tháng này)", min(TODAY_VN, REF_DATE).replace(day=1), TODAY_VN, "date_kpi")
 
         t_gtc = kpi_target([["kpi", "gtc"], ["% gtc"], ["gtc"]], 70.0,
                            exclude=["tts", "tiktok"], bc=bc_kpi, when=b_kpi)
@@ -5685,26 +7091,8 @@ if PAGE == "kpi":
         t_opr = kpi_target([["opr"]], 100.0, bc=bc_kpi, when=b_kpi)
 
         if DF_KPI.empty or DF_KPI.select_dtypes("number").notna().sum().sum() == 0:
-            st.warning("Sheet KPI chưa có số liệu. Đang dùng KPI tạm — bạn chỉnh ở dưới, "
-                       "hoặc điền vào sheet KPI là dashboard tự nhận.", icon="⚠️")
-
-        with st.expander("Chỉnh KPI thủ công"):
-            x1, x2, x3, x4, x5 = st.columns(5)
-            with x1:
-                t_gtc = st.number_input("%GTC tổng tối thiểu", 0.0, 100.0, float(t_gtc), 0.5,
-                                        key=f"kpi_gtc_{bc_kpi}")
-            with x2:
-                t_tts = st.number_input("%GTC TTS tối thiểu", 0.0, 100.0, float(t_tts), 0.5,
-                                        key=f"kpi_tts_{bc_kpi}")
-            with x3:
-                t_tra = st.number_input("%Trả hàng tối đa", 0.0, 100.0, float(t_tra), 0.5,
-                                        key=f"kpi_tra_{bc_kpi}")
-            with x4:
-                t_odr = st.number_input("ODR TTS tối thiểu", 0.0, 100.0, float(t_odr), 0.5,
-                                        key=f"kpi_odr_{bc_kpi}")
-            with x5:
-                t_opr = st.number_input("OPR TTS tối thiểu", 0.0, 100.0, float(t_opr), 0.5,
-                                        key=f"kpi_opr_{bc_kpi}")
+            st.warning("Sheet KPI chưa có số liệu, đang dùng KPI mặc định. Điền KPI vào sheet KPI là dashboard "
+                       "tự nhận.", icon="⚠️")
 
         def agg_kpi(frame):
             """Khoảng không có dòng số liệu nào thì trả None (hiện "—"), không tính thành 0%."""
@@ -5713,18 +7101,34 @@ if PAGE == "kpi":
 
         a_gtc, a_tts, a_tra, a_odr, a_opr = (agg_kpi(f) for f in (M_GTC, M_TTS, M_TRA, M_ODR, M_OPR))
 
-        _sub_tab5 = st.tabs(['KPI công ty', 'Thực tế so với KPI', 'Bám KPI theo ngày',
-                             'Nhận định AI'], key="tabs_kpi")
+        with st.expander("Hai bộ KPI: KPI công ty và KPI vận hành khác nhau thế nào?", key="exp_hai_kpi"):
+            st.markdown(
+                "| | **KPI công ty** (tab đầu) | **KPI vận hành** (tab thứ hai) |\n|---|---|---|\n"
+                "| Nguồn | Sheet **KPI công ty**, mỗi bưu cục một mức | Sheet **KPI**, theo tháng và bưu cục |\n"
+                "| Cách chấm | Theo **tháng**: lũy kế tháng so với mốc | Theo **ngày / kỳ đang xem** (N-1, tuần, tháng) |\n"
+                "| Chỉ số | %GTC Sameday (hàng mới ca 1 + ca 2), %FD (trả hàng), Lost Rate, NV thâm niên trên 3 tháng"
+                " | %GTC tổng, %GTC TikTok, ODR, OPR, tỷ lệ trả hàng, GTB, doanh thu |\n"
+                "| Dùng ở | Tab KPI công ty | Tổng quan, Vận hành, tab KPI vận hành |\n\n"
+                "Hai bộ khác mốc vì khác cách tính: %GTC Sameday chỉ tính hàng mới ca 1 + ca 2 (không gồm hàng tồn) "
+                "nên mốc khác %GTC tổng; %FD là mốc trả hàng công ty chấm theo tháng. Mỗi ô số ghi rõ "
+                "**KPI vận hành** hay **KPI công ty**; rê chuột vào dấu ⓘ để xem định nghĩa.")
+        _sub_tab5 = st.tabs(['KPI công ty', 'KPI vận hành', 'Nhận định AI'], key="tabs_kpi")
         with _sub_tab5[0]:
             kpi_cong_ty(bc_kpi, a_kpi, b_kpi)
         with _sub_tab5[1]:
-            section(f"Thực tế so với KPI · {fmt_ky(a_kpi, min(b_kpi, REF_DATE))}")
+            section(f"Thực tế so với KPI vận hành · {fmt_ky(a_kpi, min(b_kpi, REF_DATE))}")
             tom_tat = st.empty()
-            kq = [kpi_progress("%GTC tổng", a_gtc, t_gtc, True),
-                  kpi_progress("%GTC TikTok Shop", a_tts, t_tts, True),
-                  kpi_progress("Tỷ lệ trả hàng (càng thấp càng tốt)", a_tra, t_tra, False),
-                  kpi_progress("ODR TikTok Shop", a_odr, t_odr, True),
-                  kpi_progress("OPR TikTok Shop", a_opr, t_opr, True)]
+            b_dich = min(pd.Timestamp(b_kpi), REF_DATE)
+            kq = [kpi_progress("%GTC tổng", a_gtc, t_gtc, True,
+                               ve_dich(scope(M_GTC, bc_kpi), b_dich, t_gtc, True, a_kpi)),
+                  kpi_progress("%GTC TikTok Shop", a_tts, t_tts, True,
+                               ve_dich(scope(M_TTS, bc_kpi), b_dich, t_tts, True, a_kpi)),
+                  kpi_progress("Tỷ lệ trả hàng (càng thấp càng tốt)", a_tra, t_tra, False,
+                               ve_dich(scope(M_TRA, bc_kpi), b_dich, t_tra, False, a_kpi)),
+                  kpi_progress("ODR TikTok Shop", a_odr, t_odr, True,
+                               ve_dich(scope(M_ODR, bc_kpi), b_dich, t_odr, True, a_kpi)),
+                  kpi_progress("OPR TikTok Shop", a_opr, t_opr, True,
+                               ve_dich(scope(M_OPR, bc_kpi), b_dich, t_opr, True, a_kpi))]
             co_so = [k for k in kq if k is not None]
             n_dat = sum(1 for k in co_so if k)
             tom_tat.markdown(
@@ -5734,58 +7138,6 @@ if PAGE == "kpi":
                 f"nền xanh là vùng đạt, nền đỏ là vùng chưa đạt.</div>", unsafe_allow_html=True)
 
         with _sub_tab5[2]:
-            section("Bám KPI theo ngày")
-            kpi_series = []
-            for frame, name, color, tgt in ((M_GTC, "%GTC Tổng", PRIMARY, t_gtc),
-                                            (M_TTS, "%GTC TTS", SUCCESS, t_tts),
-                                            (M_TRA, "%Trả hàng", DANGER, t_tra),
-                                            (M_ODR, "ODR TTS", ACCENT, t_odr),
-                                            (M_OPR, "OPR TTS", "#00B4D8", t_opr)):
-                g = daily(sl(scope(frame, bc_kpi), a_kpi, b_kpi))
-                if not g.empty:
-                    kpi_series.append((g, name, color, tgt))
-            if kpi_series:
-                fig_kpi = go.Figure()
-                pos_kpi = label_layout([g["Giá Trị"] for g, _, _, _ in kpi_series])
-                for (g, name, color, tgt), (tpos, off) in zip(kpi_series, pos_kpi):
-                    fig_kpi.add_trace(go.Scatter(x=g["Ngày"], y=g["Giá Trị"], name=name,
-                                                 mode="lines+markers+text",
-                                                 line=dict(color=color, width=3), marker=dict(size=6),
-                                                 hoverinfo="x+y+name",
-                                                 text=point_labels(g["Giá Trị"], pct_label, 10, off),
-                                                 textposition=tpos, cliponaxis=False,
-                                                 textfont=dict(color=color, **LABEL_FONT)))
-                    fig_kpi.add_hline(y=tgt, line_dash="dot", line_color=color, line_width=1.5, opacity=0.5)
-                fig_kpi.update_yaxes(ticksuffix="%")
-                fig_kpi.update_xaxes(tickformat="%d/%m")
-                fig_kpi.update_layout(height=470)
-                plot_chart(fig_kpi, width="stretch")
-
-                tbl_kpi = daily(sl(scope(M_GTC, bc_kpi), a_kpi, b_kpi)).rename(
-                    columns={"Giá Trị": "%GTC", "Trọng Số": "Sản lượng"})
-                for frame, nm in ((M_TTS, "%GTC TTS"), (M_TRA, "%Trả hàng"), (M_ODR, "ODR TTS"),
-                                  (M_OPR, "OPR TTS")):
-                    d = daily(sl(scope(frame, bc_kpi), a_kpi, b_kpi))[["Ngày", "Giá Trị"]].rename(
-                        columns={"Giá Trị": nm})
-                    tbl_kpi = tbl_kpi.merge(d, on="Ngày", how="outer")
-                tbl_kpi = tbl_kpi.sort_values("Ngày", ascending=False)
-                tbl_kpi["Đạt KPI GTC"] = np.where(tbl_kpi["%GTC"] >= t_gtc, "Đạt", "Chưa")
-                st.dataframe(tbl_kpi, width="stretch", hide_index=True, height=320,
-                             column_config={
-                                 "Ngày": st.column_config.DateColumn(format="DD/MM/YYYY"),
-                                 "Sản lượng": st.column_config.NumberColumn(format="%,d"),
-                                 "%GTC": st.column_config.ProgressColumn(format="%.2f%%",
-                                                                         min_value=0, max_value=100),
-                                 "%GTC TTS": st.column_config.NumberColumn(format="%.2f%%"),
-                                 "%Trả hàng": st.column_config.NumberColumn(format="%.2f%%"),
-                                 "ODR TTS": st.column_config.NumberColumn(format="%.2f%%"),
-                                 "OPR TTS": st.column_config.NumberColumn(format="%.2f%%")})
-                st.download_button("TẢI CSV", tbl_kpi.to_csv(index=False).encode("utf-8-sig"),
-                                   "kpi_theo_ngay.csv", "text/csv", key="dl_kpi", on_click="ignore")
-            else:
-                note("Chưa có dữ liệu KPI trong khoảng đã chọn.")
-
-        with _sub_tab5[3]:
             def kpi_ai(name, actual, target, hib) -> str:
                 moc = "KPI tối thiểu" if hib else "KPI tối đa"
                 if actual is None:
@@ -5814,16 +7166,8 @@ if PAGE == "kpi":
 # ═══════════════════════════════════════════════════════════════════════
 if PAGE == "thi_dua":
     with st.container():
-        # Dùng div thay cho h2: quy tắc chung "h1,h2,h3,h4 { color: xanh đậm !important }"
-        # sẽ đè lên màu trắng, khiến chữ xanh đậm chìm nghỉm trên nền xanh.
-        st.markdown(f"""
-    <div class="ghn-hero" style="background:linear-gradient(120deg,{PRIMARY} 0%,#00B4D8 100%);
-                border-radius:10px;padding:20px 26px;margin-bottom:18px;
-                box-shadow:0 3px 10px rgba(0,119,182,0.25);">
-        <div class="ghn-hero-title">
-            Bảng xếp hạng thi đua giao thành công {esc(st.session_state.get('td_mode', 'Tháng')).lower()}
-        </div>
-    </div>""", unsafe_allow_html=True)
+        # Tiêu đề mục thường (không dùng banner thứ hai, tránh lặp kiểu banner chính và chiếm chỗ)
+        section(f"Bảng xếp hạng thi đua giao thành công {st.session_state.get('td_mode', 'Tháng').lower()}")
 
         r1, r2, r3 = st.columns([1.2, 1, 1.4])
         with r1:
@@ -5983,8 +7327,10 @@ if PAGE == "thi_dua":
                 # ── Ba tiêu chí xếp hạng, hạng nhỏ là tốt ──────────────────────
                 bxh["Xếp Hạng Gán"] = bxh["Gán"].rank(ascending=False, method="min").astype(int)
                 bxh["Xếp Hạng %GTC"] = bxh[col_now].rank(ascending=False, method="min").astype(int)
-                bxh["Xếp Hạng Cải Thiện"] = bxh["Tỷ Lệ Cải Thiện"].rank(ascending=False,
-                                                                        method="min").astype(int)
+                # Người chưa có kỳ trước (NV mới) không có mức cải thiện: xếp cuối tiêu chí này, không coi
+                # kỳ trước = 0% (nếu không họ chiếm hạng cải thiện #1 và đẩy cả bảng tụt hạng).
+                bxh["Xếp Hạng Cải Thiện"] = (bxh["Tỷ Lệ Cải Thiện"].where(bxh["Có Kỳ Trước"])
+                                             .rank(ascending=False, method="min", na_option="bottom").astype(int))
                 bxh["Tổng Điểm"] = (bxh["Xếp Hạng Gán"] + bxh["Xếp Hạng %GTC"]
                                     + bxh["Xếp Hạng Cải Thiện"]) / 3
 
@@ -6018,6 +7364,13 @@ if PAGE == "thi_dua":
                 with _sub_tab7[0]:
                     # ── Bục vinh danh ──────────────────────────────────────────────
                     section("Vinh danh top 3")
+                    # Ghi rõ tiêu chí: người %GTC thấp hơn vẫn có thể đứng trên nhờ gán nhiều / cải thiện nhiều.
+                    st.markdown(
+                        "<div class='note-box' style='text-align:left'><b>Cách xếp hạng:</b> điểm xếp hạng = trung bình "
+                        "3 thứ hạng (sản lượng gán, %GTC, mức cải thiện so với kỳ trước), <b>điểm càng nhỏ càng tốt</b>; "
+                        "bằng điểm thì ai %GTC cao hơn xếp trên. <b>Điều kiện nhận thưởng:</b> %GTC kỳ này từ 80% trở lên "
+                        "— chưa đạt thì suất thưởng chuyển cho người đủ điều kiện kế tiếp.</div>",
+                        unsafe_allow_html=True)
                     top3 = bxh[bxh["Hạng Thưởng"].notna()].sort_values("Hạng Thưởng")
                     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
                     pcols = st.columns(3)
@@ -6041,20 +7394,25 @@ if PAGE == "thi_dua":
                     <div class="metric-card" style="border-left-color:{SUCCESS};text-align:center;">
                         <div style="font-size:calc(35.75px * var(--fs));line-height:1;">{medals[hang_thuong]}</div>
                         <div class="m-title" style="margin-top:6px;">{esc(staff_label(row['Nhân Viên']))}</div>
-                        <div class="m-value">{row[col_now]:.2f}%</div>
+                        <div class="m-value">{row['Tổng Điểm']:.2f} <span style="font-size:0.45em">điểm</span></div>
                         <div class="m-delta up">{thuong_txt(hang_thuong)}</div>
+                        <div style="font-size:calc(14px * var(--fs));color:{TEXT};margin-top:6px;font-weight:700;">
+                            Gán #{int(row['Xếp Hạng Gán'])} · %GTC #{int(row['Xếp Hạng %GTC'])}
+                            · Cải thiện #{int(row['Xếp Hạng Cải Thiện'])}
+                        </div>
                         <div style="font-size:calc(14px * var(--fs));color:{MUTED};margin-top:4px;">
-                            {row['Gán']:,.0f} đơn gán · {row['GTC']:,.0f} đơn GTC · {ghi_chu}
+                            %GTC {row[col_now]:.2f}% · {fmt_int(row['Gán'])} đơn gán · {fmt_int(row['GTC'])} đơn GTC
+                            · cải thiện {row['Tỷ Lệ Cải Thiện']:+.2f}% · {ghi_chu}
                         </div>
                     </div>""", unsafe_allow_html=True)
 
                     n_dat = int((bxh[col_now] >= 80).sum())
                     m1, m2, m3 = st.columns(3)
                     with m1:
-                        st.markdown(metric_card("Số nhân viên dự thi (người)", f"{len(bxh):,}", None,
+                        st.markdown(metric_card("Số nhân viên dự thi (người)", f"{fmt_int(len(bxh))}", None,
                                                 ky=ten_n), unsafe_allow_html=True)
                     with m2:
-                        st.markdown(metric_card("Đạt điều kiện ≥80% (người)", f"{n_dat:,}", None,
+                        st.markdown(metric_card("Đạt điều kiện ≥80% (người)", f"{fmt_int(n_dat)}", None,
                                                 sub=f"trên tổng {len(bxh)} người",
                                                 accent=True, ky=ten_n), unsafe_allow_html=True)
                     with m3:
@@ -6073,7 +7431,7 @@ if PAGE == "thi_dua":
                         podium_cards = [
                             dict(rank=int(r["Hạng Thưởng"]), name=staff_label(r["Nhân Viên"]),
                                  pct=float(r[col_now]), prize=thuong_txt(r["Hạng Thưởng"]),
-                                 detail=f"{r['Gán']:,.0f} đơn gán · {r['GTC']:,.0f} đơn GTC")
+                                 detail=f"{fmt_int(r['Gán'])} đơn gán · {fmt_int(r['GTC'])} đơn GTC")
                             for _, r in top3.iterrows()]
                         podium_foot = (f"{len(bxh)} nhân viên dự thi  ·  {n_dat} người đạt điều kiện  ·  "
                                        f"Dữ liệu đến {kho['Ngày'].max():%d/%m/%Y}")
@@ -6286,7 +7644,7 @@ if PAGE == "thi_dua":
                     # ── Cố vấn AI ──────────────────────────────────────────────────
                     top_txt = "\n".join(
                         f"- Hạng {int(r['Xếp Hạng Tổng'])}: {staff_label(r['Nhân Viên'])} "
-                        f"({r['Bưu Cục']}) — gán {r['Gán']:,.0f}, GTC {r['GTC']:,.0f}, "
+                        f"({r['Bưu Cục']}) — gán {fmt_int(r['Gán'])}, GTC {fmt_int(r['GTC'])}, "
                         f"%GTC {r[col_now]:.2f}%, cải thiện {r['Tỷ Lệ Cải Thiện']:+.2f}%, "
                         f"tổng điểm {r['Tổng Điểm']:.2f}, "
                         f"{'ĐƯỢC THƯỞNG hạng ' + str(int(r['Hạng Thưởng'])) if pd.notna(r['Hạng Thưởng']) else ('đủ điều kiện nhưng ngoài top 3' if r[col_now] >= 80 else 'CHƯA đủ điều kiện 80%')}"
@@ -6341,16 +7699,20 @@ def truy_thu_page() -> None:
         bc_tt = st.selectbox("Bưu cục", ALL_BC, key="bc_tt")
     d = tt if bc_tt == "Tất cả" else tt[tt["Bưu Cục"].map(norm) == norm(bc_tt)]
     d = d.assign(MaNV=d[c["nv"]].map(staff_id))
-    ten_nv = d.groupby("MaNV")[c["nv"]].last().map(staff_label)
-    with r2:
-        nv_tt = st.selectbox("Nhân viên", ["Tất cả"] + sorted(ten_nv), key="nv_tt")
-    with r3:
+    with r3:      # chọn khoảng ngày trước để danh sách nhân viên chỉ gồm người có khoản truy thu trong khoảng đó
         tt_max = tt["Ngày"].max() if tt["Ngày"].notna().any() else REF_DATE
         a_tt, b_tt = date_range_picker("Khoảng ngày kết luận truy thu", tt_max.replace(day=1), tt_max,
-                                       "date_tt")
+                                       "date_tt", max_d=tt_max)
+    d = d[(d["Ngày"] >= a_tt) & (d["Ngày"] <= b_tt)]
+    ten_nv = d.groupby("MaNV")[c["nv"]].last().map(staff_label)
+    tt_opts = ["Tất cả"] + sorted(ten_nv)
+    if st.session_state.get("nv_tt") not in tt_opts:
+        st.session_state["nv_tt"] = "Tất cả"
+    with r2:
+        nv_tt = st.selectbox("Nhân viên", tt_opts, key="nv_tt",
+                             help=f"{len(ten_nv)} nhân viên có khoản truy thu trong khoảng ngày đã chọn")
     if nv_tt != "Tất cả":
         d = d[d["MaNV"].map(ten_nv) == nv_tt]
-    d = d[(d["Ngày"] >= a_tt) & (d["Ngày"] <= b_tt)]
 
     num = lambda k: (pd.to_numeric(d[c[k]], errors="coerce").fillna(0) if c[k]   # noqa: E731
                      else pd.Series(0.0, index=d.index))
@@ -6411,7 +7773,7 @@ def truy_thu_page() -> None:
                 .sort_values())
         fig_nv = go.Figure(go.Bar(
             x=g_nv.values, y=[ten_nv.get(m, m) for m in g_nv.index], orientation="h",
-            marker_color=ACCENT, text=[money_label(v) for v in g_nv.values],
+            marker_color=PRIMARY, text=[money_label(v) for v in g_nv.values],
             textposition="outside", cliponaxis=False,
             hovertemplate="%{y}<br>%{x:,.0f} đ<extra></extra>"))
         fig_nv.update_layout(title="Top 10 nhân viên bị truy thu nhiều nhất",
@@ -6444,9 +7806,12 @@ def truy_thu_page() -> None:
     if "Ngày nghỉ việc" in t.columns:
         t["Ngày nghỉ việc"] = t["Ngày nghỉ việc"].replace({"-": "", "nan": ""})
     so = st.column_config.NumberColumn(format="localized")
+    cot = ["Nhân viên", "Phải truy thu (đ)", "Còn phải thu (đ)", "Đã truy thu (đ)", "Số khoản", "Bưu cục"]
+    t = t[cot + [k for k in t.columns if k not in cot]]
     st.dataframe(t, hide_index=True, width="stretch",
-                 column_config={k: so for k in ("Số khoản", "Phải truy thu (đ)", "Đã truy thu (đ)",
-                                                "Còn phải thu (đ)")})
+                 column_config={**{k: so for k in ("Số khoản", "Phải truy thu (đ)", "Đã truy thu (đ)",
+                                                   "Còn phải thu (đ)")},
+                                "Nhân viên": st.column_config.TextColumn(pinned=True)})
 
     section("Theo loại truy thu")
     hinh = (d.pivot_table(index="_loai", columns=c["hinh_thuc"], values="_phai", aggfunc="sum",
@@ -6462,14 +7827,14 @@ def truy_thu_page() -> None:
                                 "Tỷ trọng": st.column_config.NumberColumn(format="%.1f%%")})
 
     section(f"Chi tiết {len(d)} khoản truy thu")
-    cols = ["Ngày", c["ma_don"], c["nv"], "Bưu Cục", c["loai"], c["hinh_thuc"],
-            "_phai", "_da", "_con"]
+    cols = ["Ngày", c["nv"], "_phai", "_con", "_da", c["ma_don"], "Bưu Cục", c["loai"], c["hinh_thuc"]]
     ct = (d[[x for x in cols if x]].sort_values("Ngày", ascending=False)
           .rename(columns={"Ngày": "Ngày kết luận", "Bưu Cục": "Bưu cục", "_phai": "Phải truy thu (đ)",
                            "_da": "Đã truy thu (đ)", "_con": "Còn phải thu (đ)"}))
     ct[c["nv"]] = ct[c["nv"]].map(staff_label)
     st.dataframe(ct, hide_index=True, width="stretch",
                  column_config={"Ngày kết luận": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                                c["nv"]: st.column_config.TextColumn(pinned=True),
                                 **{k: so for k in ct.columns if k.endswith("(đ)")}})
 
 
@@ -6479,17 +7844,381 @@ if PAGE == "truy_thu":
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# VẬN HÀNH EVENT (cao điểm 11.11)
+# KIỂM SOÁT HÀNG
+# ═══════════════════════════════════════════════════════════════════════
+# Sheet kiểm soát hàng: NGÀY | TÊN NHÂN VIÊN (tên gọi, vd. "Như") | MÃ ĐƠN | COD | TRẠNG THÁI | GHI CHÚ | note.
+# Mỗi dòng là một đơn được ghi kiểm soát trong ngày; cùng mã đơn ghi ở nhiều ngày là đơn còn tồn nhiều ngày.
+# Sheet chưa có cột bưu cục: mọi tên nhân viên đều khớp nhân viên (QBI) Đồng Thuận nên gán bưu cục đó.
+# Sheet có thêm cột "Bưu cục" thì dashboard tự lấy theo cột đó.
+KSH_LINK = "https://docs.google.com/spreadsheets/d/1tq_tuyeSePUs2vtVMINEnfiiDr4qsZDCyTwEdU1qQZ8/edit?gid=0"
+KSH_BC = "(QBI) Đồng Thuận"
+
+
+def ksh_ngay(raw: pd.Series) -> pd.Series:
+    """Ngày của sheet kiểm soát hàng LUÔN là ngày/tháng/năm ("01/11/2026"). Không dùng parse_dates chung:
+    hàm đó thử tháng/ngày trước, nên khi sheet mới có ngày 1–12 thì "01/11" bị đọc thành 11/01.
+    Ô thiếu năm ("22/11"), ngày không có thật ("31/11/2026") hoặc năm vô lý -> NaT (báo riêng)."""
+    s = raw.fillna("").astype(str).str.strip()
+    p = pd.to_datetime(s, format="%d/%m/%Y", errors="coerce")
+    for fmt in ("%d/%m/%y", "%d-%m-%Y", "%Y-%m-%d"):
+        p = p.fillna(pd.to_datetime(s, format=fmt, errors="coerce"))
+    hop_ly = p.dt.year.between(2020, TODAY_VN.year + 1)
+    return p.where(hop_ly)
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def ksh_data() -> dict:
+    """Đọc sheet kiểm soát hàng, giữ nguyên chữ (mã đơn, trạng thái, ghi chú).
+    Trả {"d": các dòng có mã đơn và ngày đọc được, "loi_ngay": dòng có mã đơn nhưng ngày không đọc được,
+    "loi": lý do nếu không đọc được sheet}."""
+    rong = {"d": pd.DataFrame(), "loi_ngay": pd.DataFrame(), "loi": None}
+    try:
+        resp = requests.get(make_csv_url(KSH_LINK), timeout=30)
+        resp.raise_for_status()
+        raw = pd.read_csv(io.BytesIO(resp.content), dtype=str)
+    except Exception as exc:  # noqa: BLE001
+        return {**rong, "loi": type(exc).__name__}
+    raw.columns = [str(c).strip() for c in raw.columns]
+    g = lambda keys, ex=(): pick_col(raw, keys, exclude=ex)   # noqa: E731
+    c_ngay, c_nv, c_ma = g([["ngay"]]), g([["nhan vien"], ["ten"]]), g([["ma don"], ["ma"]])
+    if not (c_ngay and c_nv and c_ma):
+        return {**rong, "loi": "thiếu cột NGÀY / TÊN NHÂN VIÊN / MÃ ĐƠN"}
+    c_cod, c_tt, c_gc, c_note, c_bc = g([["cod"]]), g([["trang thai"]]), g([["ghi chu"]]), g([["note"]]), g([["buu cuc"]])
+    txt = lambda c: raw[c].fillna("").astype(str).str.strip() if c else pd.Series("", index=raw.index)  # noqa: E731
+    d = pd.DataFrame({
+        "_i": np.arange(len(raw)), "Ngày": ksh_ngay(raw[c_ngay]), "Ngày ghi": txt(c_ngay), "NV": txt(c_nv),
+        # mã đơn: bỏ MỌI khoảng trắng ("AAA 333" = "AAA333"), viết hoa
+        "Mã đơn": txt(c_ma).str.replace(r"\s+", "", regex=True).str.upper(),
+        "COD": pd.to_numeric(_parse_num_col(raw[c_cod]), errors="coerce") if c_cod else np.nan,
+        "Trạng thái": txt(c_tt),
+        "Ghi chú": (txt(c_gc) + " " + txt(c_note)).str.strip(),
+        "Bưu Cục": (txt(c_bc).map(lambda v: _BC_CANON.get(norm(v), v) or KSH_BC) if c_bc else KSH_BC)})
+    d = d[d["Mã đơn"] != ""]        # bỏ dòng tiêu đề ngày ("1/11") và dòng trống
+    return {"d": d[d["Ngày"].notna()].reset_index(drop=True),
+            "loi_ngay": d[d["Ngày"].isna()].reset_index(drop=True), "loi": None}
+
+
+_DAU_THANH = {"̀", "́", "̃", "̉", "̣"}     # huyền, sắc, ngã, hỏi, nặng
+
+
+def ten_co_dau(text: str) -> str:
+    """Tên giữ dấu để so khớp: chữ thường, dấu thanh dồn về cuối mỗi chữ nên "Hoạ" = "Họa", "Thuỷ" = "Thủy",
+    nhưng "Phương" khác "Phượng", "Họa" khác "Hòa" (bỏ hết dấu thì các cặp này trùng nhau)."""
+    out = []
+    for w in str(text).lower().split():
+        w = unicodedata.normalize("NFD", w)
+        thanh = "".join(c for c in w if c in _DAU_THANH)
+        out.append(unicodedata.normalize("NFC", "".join(c for c in w if c not in _DAU_THANH)) + thanh)
+    return " ".join(out)
+
+
+def ksh_ten_nv(d: pd.DataFrame) -> dict[tuple[str, str], str]:
+    """(bưu cục, tên gọi trên sheet) -> "mã · họ tên" của nhân viên CÙNG bưu cục (sheet Lương / Năng suất).
+    Ghép theo từng bưu cục: cùng tên gọi "Phương" ở hai bưu cục là hai người khác nhau.
+    - So giữ dấu trước (Phương ≠ Phượng), không ai khớp mới so bỏ dấu.
+    - Khớp nhiều người: bỏ người khớp đúng một tên gọi dài hơn có trên sheet ("Sơn" bỏ "Hồ Thanh Sơn" vì có
+      "Thanh Sơn"); còn nhiều người thì chọn người có làm trong khoảng ngày của sheet.
+    - Vẫn không xác định được: giữ tên gọi, các cách viết khác nhau ("Thuỷ"/"Thủy", "BÌnh") gộp về một cách viết."""
+    ds, co_lam = [], set()
+    for f in (DF_LUONG_NGAY, DF_NSGTC):
+        c = pick_col(f, [["nhan vien"]])
+        if not c or f.empty:
+            continue
+        if "Bưu Cục" in f.columns:
+            ds += list(f[[c, "Bưu Cục"]].dropna().itertuples(index=False, name=None))
+        if "Ngày" in f.columns and not d.empty:
+            m = (f["Ngày"] >= d["Ngày"].min()) & (f["Ngày"] <= d["Ngày"].max())
+            co_lam |= set(f.loc[m, c].map(staff_id))
+    bo_ma = lambda t: re.sub(r"^\d+\s*[_\-]\s*", "", str(t))   # noqa: E731
+    out: dict[tuple[str, str], str] = {}
+    for bc in d["Bưu Cục"].unique():
+        nv_bc: dict[str, str] = {}
+        for ten, b in ds:
+            if norm(b) == norm(bc):
+                nv_bc.setdefault(staff_id(ten), ten)
+        goi_bc = [x for x in d.loc[d["Bưu Cục"] == bc, "NV"].unique() if x.strip()]
+        for khoa in (ten_co_dau, norm):
+            ngan_k = {khoa(x) for x in goi_bc}
+            ho_ten = {t: khoa(bo_ma(t)) for t in nv_bc.values()}
+            for goi in goi_bc:
+                k = khoa(goi)
+                if not k or (bc, goi) in out:
+                    continue
+                ung = [t for t, ht in ho_ten.items() if ht.endswith(" " + k)]
+                gon = [t for t in ung if not any(o != k and o.endswith(" " + k) and ho_ten[t].endswith(" " + o)
+                                                 for o in ngan_k)]
+                ung = gon or ung
+                if len(ung) > 1:
+                    ung = [t for t in ung if staff_id(t) in co_lam] or ung
+                if len(ung) == 1:
+                    out[(bc, goi)] = staff_label(ung[0])
+        # chưa ghép được: gộp các cách viết của cùng một tên gọi, lấy cách viết gặp nhiều nhất
+        con = [x for x in d.loc[d["Bưu Cục"] == bc, "NV"] if x.strip() and (bc, x) not in out]
+        cach_viet: dict[str, Counter] = {}
+        for x in con:
+            cach_viet.setdefault(ten_co_dau(x), Counter())[x.strip()] += 1
+        for x in set(con):
+            cv = cach_viet[ten_co_dau(x)]
+            out[(bc, x)] = max(cv, key=lambda v: (cv[v], v == v.title()))
+    return out
+
+
+def _md_text(s: str) -> str:
+    """Chữ người dùng gõ đưa vào st.caption/markdown: thoát ký tự định dạng để hiện đúng nguyên văn."""
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!<>|~$])", r"\\\1", str(s))
+
+
+def _csv_an_toan(df: pd.DataFrame) -> bytes:
+    """CSV tải về: ô chữ bắt đầu bằng = + - @ thêm dấu ' để Excel không chạy như công thức."""
+    out = df.copy()
+    for c in out.columns:
+        if out[c].dtype == object:
+            out[c] = out[c].map(lambda v: "'" + v if isinstance(v, str) and v[:1] in "=+-@" else v)
+    return out.to_csv(index=False).encode("utf-8-sig")
+
+
+def _gop_trung(d: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Cùng mã đơn ghi nhiều lần trong MỘT ngày (cùng bưu cục) là nhập trùng: gộp thành 1 dòng.
+    Trạng thái lấy dòng có trạng thái ghi SAU CÙNG trên sheet; COD lấy ô đầu tiên có số; ghi chú gộp lại;
+    nhân viên lấy người ghi đầu tiên (cột "Người ghi" liệt kê đủ). Trả (bảng đã gộp, bảng các nhóm trùng)."""
+    d = d.sort_values("_i")
+    khoa = ["Bưu Cục", "Ngày", "Mã đơn"]
+    noi = lambda s: ", ".join(dict.fromkeys(x for x in s if x))   # noqa: E731
+    g = d.groupby(khoa, sort=False).agg(
+        _i=("_i", "min"), NV=("NV", "first"), **{"Nhân viên": ("Nhân viên", "first")},
+        **{"Người ghi": ("Nhân viên", noi)},
+        **{"Trạng thái": ("Trạng thái", lambda s: next((x for x in reversed(list(s)) if x), ""))},
+        COD=("COD", "first"), **{"Ghi chú": ("Ghi chú", noi)}, **{"Số lần nhập": ("_i", "size")}).reset_index()
+    g["_lk"] = g["Trạng thái"].map(lambda v: "luu kho" in norm(v))
+    return g, g[g["Số lần nhập"] > 1]
+
+
+def kiem_soat_page() -> None:
+    """Trang Kiểm soát hàng: số đơn ghi kiểm soát theo ngày, theo nhân viên, đơn tồn nhiều ngày, lưu kho chờ trả."""
+    kq = ksh_data()
+    if kq["loi"]:
+        note(f"Chưa đọc được sheet kiểm soát hàng ({kq['loi']}).")
+        return
+    d, loi_ngay = kq["d"], kq["loi_ngay"]
+    if USER_BC:
+        d = d[d["Bưu Cục"].map(norm) == norm(USER_BC)]
+        loi_ngay = loi_ngay[loi_ngay["Bưu Cục"].map(norm) == norm(USER_BC)]
+    if d.empty:
+        note(f"Sheet kiểm soát hàng chưa có số liệu{' của ' + USER_BC if USER_BC else ''}. "
+             f"Hiện sheet đang ghi cho {KSH_BC}.")
+        return
+    ten = ksh_ten_nv(d)
+    d = d.assign(**{"Nhân viên": [ten.get((b, x), x.strip()) for b, x in zip(d["Bưu Cục"], d["NV"])]})
+
+    r1, r2, r3 = st.columns([1.1, 1.3, 1.3])
+    with r1:
+        bc_k = st.selectbox("Bưu cục", ALL_BC, key="bc_ksh")
+    if bc_k != "Tất cả":
+        d = d[d["Bưu Cục"].map(norm) == norm(bc_k)]
+        loi_ngay = loi_ngay[loi_ngay["Bưu Cục"].map(norm) == norm(bc_k)]
+    if d.empty:
+        note(f"Sheet kiểm soát hàng chưa có số liệu của {bc_k}. Hiện sheet đang ghi cho {KSH_BC}.")
+        return
+    d, trung = _gop_trung(d)
+    k_max = d["Ngày"].max()
+    with r3:
+        a_k, b_k = date_range_picker("Khoảng ngày", k_max.replace(day=1), k_max, "date_ksh", max_d=k_max)
+    dk_all = d[(d["Ngày"] >= a_k) & (d["Ngày"] <= b_k)]          # mọi nhân viên trong khoảng ngày
+    nv_opts = ["Tất cả"] + sorted(dk_all["Nhân viên"].unique())
+    if st.session_state.get("nv_ksh") not in nv_opts:
+        st.session_state["nv_ksh"] = "Tất cả"
+    with r2:
+        nv_k = st.selectbox("Nhân viên", nv_opts, key="nv_ksh",
+                            help=f"{len(nv_opts) - 1} nhân viên có đơn kiểm soát trong khoảng ngày đã chọn")
+    cua_nv = (lambda f: f) if nv_k == "Tất cả" else (lambda f: f[f["Nhân viên"] == nv_k])   # noqa: E731
+    dk, d_nv = cua_nv(dk_all), cua_nv(d)
+    ky = fmt_ky(a_k, b_k)
+
+    if not loi_ngay.empty:
+        with st.expander(f"⚠️ {len(loi_ngay)} dòng có mã đơn nhưng ô NGÀY không đọc được (thiếu năm, sai ngày) "
+                         "— chưa được tính, cần sửa lại trên sheet"):
+            st.dataframe(loi_ngay[["Ngày ghi", "Mã đơn", "NV", "Trạng thái"]].rename(
+                columns={"Ngày ghi": "Ô NGÀY trên sheet", "NV": "Tên nhân viên"}), hide_index=True, width="stretch")
+    if dk.empty:
+        note("Không có đơn kiểm soát nào trong khoảng ngày đã chọn.")
+        return
+
+    # ── Ô số ────────────────────────────────────────────────────────────
+    # Chuỗi theo ngày trên MỌI ngày sheet có ghi (ngày nhân viên đang lọc không có đơn = 0), để đường xu hướng
+    # và "so với ngày trước" không nhảy cóc qua ngày trống.
+    ngay_sheet = pd.DatetimeIndex(sorted(d["Ngày"].unique()))
+    theo_ngay = (d_nv.groupby("Ngày").agg(n=("Mã đơn", "size"), lk=("_lk", "sum"))
+                 .reindex(ngay_sheet, fill_value=0))
+    n_moi = pd.Timestamp(dk["Ngày"].max())
+    truoc = [x for x in ngay_sheet if x < n_moi]
+    n_hom = int(theo_ngay.loc[n_moi, "n"])
+    n_truoc = int(theo_ngay.loc[truoc[-1], "n"]) if truoc else None
+    trong_ky = theo_ngay.loc[(theo_ngay.index >= a_k) & (theo_ngay.index <= n_moi)]
+    # Đơn ghi từ 2 ngày trở lên: đếm số ngày trên MỌI người ghi (một đơn có thể do nhiều người ghi),
+    # rồi lấy những đơn của nhân viên đang lọc.
+    so_ngay = dk_all.groupby("Mã đơn")["Ngày"].nunique()
+    ma_nv = dk["Mã đơn"].unique()
+    lap = so_ngay[so_ngay.index.isin(ma_nv) & (so_ngay >= 2)]
+    lk_ma = dk.loc[dk["_lk"], "Mã đơn"].nunique()
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        st.markdown(metric_card("Đơn kiểm soát · ngày (đơn)", fmt_int(n_hom),
+                                (n_hom - n_truoc) if n_truoc is not None else None, "đơn", False, n_truoc is not None,
+                                sub=(f"so với {pd.Timestamp(truoc[-1]):%d/%m}" if truoc
+                                     else "chưa có ngày trước để so sánh"),
+                                ky=f"Ngày {n_moi:%d/%m/%Y}", spark=spark_by_day(theo_ngay["n"].loc[:n_moi])),
+                    unsafe_allow_html=True)
+    with k2:
+        st.markdown(metric_card("Lượt đơn kiểm soát (lượt)", fmt_int(len(dk)), None, "đơn", False, accent=True,
+                                sub=f"{fmt_int(len(ma_nv))} mã đơn · {dk['Ngày'].nunique()} ngày", ky=ky,
+                                spark=spark_by_day(trong_ky["n"])), unsafe_allow_html=True)
+    with k3:
+        st.markdown(metric_card("Đơn ghi từ 2 ngày trở lên (đơn)", fmt_int(len(lap)), None, "đơn", False,
+                                sub=(f"lâu nhất {int(lap.max())} ngày · "
+                                     f"{len(lap) / max(len(ma_nv), 1) * 100:.0f}% số mã đơn") if len(lap) else
+                                "không có đơn tồn nhiều ngày", ky=ky), unsafe_allow_html=True)
+    with k4:
+        st.markdown(metric_card("Lưu kho chờ trả (đơn)", fmt_int(lk_ma), None, "đơn", False,
+                                sub=f"{fmt_int(int(dk['_lk'].sum()))} lượt ghi trạng thái này", ky=ky,
+                                spark=spark_by_day(trong_ky["lk"])), unsafe_allow_html=True)
+
+    tr_k = cua_nv(trung[(trung["Ngày"] >= a_k) & (trung["Ngày"] <= b_k)])
+    if not tr_k.empty:
+        n_du = int((tr_k["Số lần nhập"] - 1).sum())
+        with st.expander(f"Sheet có {n_du} dòng nhập trùng (cùng mã đơn, cùng ngày), dashboard chỉ tính 1 lần"):
+            st.dataframe(tr_k[["Ngày", "Mã đơn", "Người ghi", "Trạng thái", "Số lần nhập"]]
+                         .sort_values("Ngày", ascending=False), hide_index=True, width="stretch",
+                         column_config={"Ngày": st.column_config.DateColumn(format="DD/MM/YYYY")})
+
+    # ── Biểu đồ ─────────────────────────────────────────────────────────
+    section(f"Đơn kiểm soát theo ngày và theo nhân viên · {ky}")
+    g = dk.groupby("Ngày").agg(n=("Mã đơn", "size"), lk=("_lk", "sum")).reset_index()
+    g["khac"] = g["n"] - g["lk"]
+    nhieu = len(g) > 10
+    fig = go.Figure()
+    fig.add_trace(go.Bar(x=g["Ngày"], y=g["khac"], name="Đơn kiểm soát khác", marker_color=COL_VOL,
+                         hovertemplate="%{x|%d/%m}<br>Khác %{y:,.0f} đơn<extra></extra>"))
+    # nhãn tổng ghi trên đỉnh cột (trace trên cùng), nhiều ngày thì xoay dọc cho khỏi đè nhau
+    fig.add_trace(go.Bar(x=g["Ngày"], y=g["lk"], name="Lưu kho chờ trả", marker_color=DANGER,
+                         text=[fmt_int(v) for v in g["n"]], textposition="outside", cliponaxis=False,
+                         textangle=-90 if nhieu else 0, textfont=dict(color=TEXT, **LABEL_FONT),
+                         hovertemplate="%{x|%d/%m}<br>Lưu kho chờ trả %{y:,.0f} đơn<extra></extra>"))
+    fig.update_yaxes(title_text="Số đơn", range=[0, float(g["n"].max()) * (1.3 if nhieu else 1.2) or 1])
+    fig.update_layout(title="Số đơn kiểm soát theo ngày", barmode="stack", height=400, bargap=0.3,
+                      uniformtext_minsize=8, legend=dict(orientation="h", y=-0.25), margin=dict(l=70, r=30, b=100))
+    plot_chart(fig, width="stretch")
+
+    # Phân bổ theo bưu cục: lượt ghi, số mã đơn, đơn ghi từ 2 ngày trở lên
+    if dk["Bưu Cục"].nunique() > 1:
+        so_ngay_bc = dk_all.groupby(["Bưu Cục", "Mã đơn"])["Ngày"].nunique().reset_index()
+        pb = (dk.groupby("Bưu Cục").agg(n=("Mã đơn", "size"), ma=("Mã đơn", "nunique"), lk=("_lk", "sum"))
+              .join(so_ngay_bc[so_ngay_bc["Ngày"] >= 2].groupby("Bưu Cục").size().rename("lap"))
+              .fillna({"lap": 0}).reset_index().sort_values("n"))
+        fig_bc = go.Figure()
+        fig_bc.add_trace(go.Bar(x=pb["n"], y=pb["Bưu Cục"], orientation="h", name="Lượt ghi",
+                                marker_color=[mau_bc(b) or PRIMARY for b in pb["Bưu Cục"]],
+                                text=[f"{fmt_int(n)} lượt · {fmt_int(m)} mã · {fmt_int(l)} đơn từ 2 ngày"
+                                      for n, m, l in zip(pb["n"], pb["ma"], pb["lap"])],
+                                textposition="outside", cliponaxis=False,
+                                hovertemplate="%{y}<br>%{x:,.0f} lượt ghi<extra></extra>"))
+        fig_bc.update_xaxes(range=[0, float(pb["n"].max()) * 1.9 or 1])
+        fig_bc.update_layout(title="Phân bổ đơn kiểm soát theo bưu cục", showlegend=False,
+                             height=max(240, 60 * len(pb) + 150), margin=dict(l=10, r=30, t=80, b=40))
+        plot_chart(fig_bc, ky=ky, width="stretch")
+    else:
+        st.caption(f"Sheet kiểm soát hàng hiện chỉ ghi cho {esc(str(dk['Bưu Cục'].iloc[0]))}; "
+                   "khi có thêm bưu cục, trang tự hiện phân bổ theo bưu cục.")
+
+    nv = (dk.groupby("Nhân viên").agg(n=("Mã đơn", "size"), lk=("_lk", "sum"), ma=("Mã đơn", "nunique"))
+            .reset_index().sort_values("n"))
+    ten_hien = nv["Nhân viên"].map(esc)      # tên lấy từ sheet: không cho Plotly hiểu thẻ HTML
+    fig_nv = go.Figure()
+    fig_nv.add_trace(go.Bar(x=nv["n"] - nv["lk"], y=ten_hien, orientation="h", name="Đơn kiểm soát khác",
+                            marker_color=COL_VOL, hovertemplate="%{y}<br>Khác %{x:,.0f} lượt<extra></extra>"))
+    fig_nv.add_trace(go.Bar(x=nv["lk"], y=ten_hien, orientation="h", name="Lưu kho chờ trả",
+                            marker_color=DANGER, hovertemplate="%{y}<br>Lưu kho chờ trả %{x:,.0f} lượt<extra></extra>"))
+    fig_nv.add_trace(go.Scatter(x=nv["n"], y=ten_hien, mode="text", hoverinfo="skip", showlegend=False,
+                                text=[f" {fmt_int(a)} · {fmt_int(m)} mã" for a, m in zip(nv["n"], nv["ma"])],
+                                textposition="middle right", textfont=dict(color=TEXT, size=12), cliponaxis=False))
+    fig_nv.update_xaxes(title_text=None, range=[0, float(nv["n"].max()) * 1.45 or 1])
+    fig_nv.update_yaxes(automargin=True, tickfont=dict(size=12))
+    fig_nv.update_layout(title="Số đơn kiểm soát theo nhân viên (lượt · số mã đơn)", barmode="stack",
+                         showlegend=True, bargap=0.3, height=max(300, 34 * len(nv) + 160),
+                         legend=dict(orientation="h", y=-0.12), margin=dict(l=10, r=40, t=80, b=60))
+    plot_chart(fig_nv, ky=ky, width="stretch")
+
+    cao = lambda n, tran: min(38 + 35 * n + 3, tran)   # noqa: E731  (chiều cao bảng vừa đủ số dòng)
+
+    # ── Đơn tồn nhiều ngày ──────────────────────────────────────────────
+    section(f"Đơn ghi kiểm soát từ 2 ngày trở lên ({fmt_int(len(lap))} đơn)")
+    if lap.empty:
+        note("Không có đơn nào bị ghi kiểm soát từ 2 ngày trở lên trong khoảng ngày đã chọn.")
+    else:
+        x = dk_all[dk_all["Mã đơn"].isin(lap.index)].sort_values(["Ngày", "_i"])
+        tt_cuoi = x[x["Trạng thái"] != ""].groupby("Mã đơn")["Trạng thái"].last()
+        bl = (x.groupby("Mã đơn").agg(**{"Bưu Cục": ("Bưu Cục", "last"),
+                                          "Số ngày": ("Ngày", "nunique"), "Ngày đầu": ("Ngày", "min"),
+                                          "Ngày cuối": ("Ngày", "max"),
+                                          "Nhân viên": ("Người ghi", lambda s: ", ".join(
+                                              dict.fromkeys(y for v in s for y in v.split(", ") if y)))})
+                .assign(**{"Trạng thái": lambda t: t.index.map(tt_cuoi).fillna("")})
+                .sort_values(["Số ngày", "Ngày cuối"], ascending=[False, False]).reset_index())
+        bl = bl.rename(columns={"Nhân viên": "Nhân viên ghi (phụ trách)"})
+        bl["Bưu Cục"] = bl["Bưu Cục"].astype(str).str.replace("(QBI) ", "", regex=False)
+
+        def to_mau(v):
+            """2 ngày vàng · 3 ngày cam · từ 4 ngày đỏ (nền nhạt, chữ đậm)."""
+            return ("background-color:#FDECEE;color:#B02A37;font-weight:800" if v >= 4 else
+                    "background-color:#FFE8CC;color:#B86200;font-weight:800" if v == 3 else
+                    "background-color:#FFF8DB;color:#8A6D00;font-weight:700")
+        st.markdown("<div style='font-size:13px;color:#6C757D;margin-bottom:4px'>Cột <b>Số ngày</b>: "
+                    "<span style='background:#FFF8DB;padding:1px 6px;border-radius:4px'>2 ngày</span> "
+                    "<span style='background:#FFE8CC;padding:1px 6px;border-radius:4px'>3 ngày</span> "
+                    "<span style='background:#FDECEE;padding:1px 6px;border-radius:4px'>từ 4 ngày</span> — tồn càng "
+                    "lâu càng cần xử lý dứt điểm.</div>", unsafe_allow_html=True)
+        st.dataframe(bl.style.map(to_mau, subset=["Số ngày"]), hide_index=True, width="stretch",
+                     height=cao(len(bl), 420),
+                     column_config={"Mã đơn": st.column_config.TextColumn(pinned=True),
+                                    "Ngày đầu": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                                    "Ngày cuối": st.column_config.DateColumn(format="DD/MM/YYYY")})
+
+    # ── Danh sách chi tiết ──────────────────────────────────────────────
+    section("Danh sách đơn kiểm soát")
+    q = re.sub(r"\s+", "", st.text_input("Tìm mã đơn", key="ksh_q",
+                                         placeholder="Gõ một phần mã đơn, vd. GYMA")).upper()
+    ct = dk if not q else dk[dk["Mã đơn"].str.contains(re.escape(q), na=False)]
+    ct = ct.sort_values(["Ngày", "Nhân viên", "_i"], ascending=[False, True, True]).assign(
+        COD=lambda t: t["COD"].map(lambda v: fmt_int(v) if pd.notna(v) else ""))   # 1.250.000, ô trống để trống
+    cols = ["Ngày", "Mã đơn"] + (["Bưu Cục"] if bc_k == "Tất cả" else []) + ["Nhân viên", "Trạng thái", "COD", "Ghi chú"]
+    cols = [c for c in cols if c not in ("COD", "Ghi chú") or (ct[c] != "").any()]
+    ct = ct[cols]
+    st.caption(f"{fmt_int(len(ct))} dòng" + (f" có mã chứa \"{_md_text(q)}\"" if q else ""))
+    st.dataframe(ct, hide_index=True, width="stretch", height=cao(len(ct), 460),
+                 column_config={"Ngày": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                                "Mã đơn": st.column_config.TextColumn(width="medium", pinned=True)})
+    st.download_button("TẢI CSV DANH SÁCH", _csv_an_toan(ct),
+                       f"kiem_soat_hang_{a_k:%Y%m%d}_{b_k:%Y%m%d}.csv", "text/csv", key="dl_ksh",
+                       on_click="ignore")
+
+
+if PAGE == "kiem_soat_hang":
+    with st.container():
+        kiem_soat_page()
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# CAPACITY & DỰ BÁO NHÂN SỰ (trang van_hanh_event; trước đây là Vận hành Event cao điểm 11.11)
 # ═══════════════════════════════════════════════════════════════════════
 # Ba tab báo cáo dựng sẵn trong file Năng suất: mỗi tab gồm nhiều khối bảng xếp dọc (tiêu đề
 # "1. …", "2. …"), không phải bảng phẳng, nên đọc nguyên lưới ô rồi tách từng khối.
 _EVENT_SHEET = "https://docs.google.com/spreadsheets/d/1OemA7cIZM-5AAvsnQuQphNArKw43de27W75Z-Ri6BcQ/edit?gid="
 EVENT_LINKS = {
-    "cao_diem": _EVENT_SHEET + "1111",   # Cao điểm 11.11
+    "cao_diem": _EVENT_SHEET + "1111",   # Vận hành hằng ngày (trước là "Cao điểm 11.11")
     "tuyen": _EVENT_SHEET + "1114",      # Cảnh báo tuyến
-    "nhan_su": _EVENT_SHEET + "1113",    # Tính nhân sự
     "capacity": _EVENT_SHEET + "1115",   # Capacity nhập BC: đơn nhập từng ngày (Thực / Dự báo)
 }
+# Tab "Tính nhân sự" (gid 1113) đã bị xoá khỏi sheet: định mức hàng về/NV nay nhập tay ở khối 1 tab
+# Vận hành hằng ngày; dashboard không đọc tab đó nữa.
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
@@ -6501,10 +8230,14 @@ def load_grid(key: str) -> pd.DataFrame:
     return g.apply(lambda c: c.str.strip())
 
 
-def grid_param(g: pd.DataFrame, label: str, col: int = 1) -> str:
-    """Giá trị ô bên phải ô có chữ `label` ở cột A (vùng thông số)."""
-    hit = g.index[g[0] == label]
-    return g.iat[hit[0], col] if len(hit) else ""
+def grid_param(g: pd.DataFrame, label: str) -> str:
+    """Giá trị ô ngay bên phải ô có chữ `label` (vùng thông số). Nhãn có thể nằm ở cột A hoặc ở cột khác
+    (vd. %GTC đạt thưởng, Thưởng/người/ngày nằm ở cột G, giá trị ở cột H)."""
+    for j in range(g.shape[1] - 1):
+        hit = g.index[g.iloc[:, j].astype(str).str.strip() == label]
+        if len(hit):
+            return g.iat[hit[0], j + 1]
+    return ""
 
 
 def grid_block(g: pd.DataFrame, header_first: str, title: str | None = None) -> pd.DataFrame:
@@ -6556,28 +8289,27 @@ def event_data() -> dict:
             grids[k] = load_grid(k)
         except Exception as exc:  # noqa: BLE001
             grids[k], loi[k] = pd.DataFrame(), f"{type(exc).__name__}: {exc}"
-    cd, tu, ns, cap = grids["cao_diem"], grids["tuyen"], grids["nhan_su"], grids["capacity"]
+    cd, tu, cap = grids["cao_diem"], grids["tuyen"], grids["capacity"]
     if not cd.empty:
         out["tieu_de"] = cd.iat[0, 0]
-        out["peak"] = to_num(grid_block(cd, "Bưu cục", "1."))
-        out["daily"] = to_num(grid_block(cd, "Ngày", "3."))
-        out["nv_gtc"] = to_num(grid_block(cd, "Bưu cục", "4."))
-        t4 = cd.index[cd[0].str.startswith("4.")]
-        out["nv_gtc_tieu_de"] = re.sub(r"^4\.\s*", "", cd.iat[t4[0], 0]) if len(t4) else ""
+        # Khối 1: định mức nhân sự (NV giao 7 ngày, hàng về TB / cao nhất 7 ngày, NV cần, hàng về/NV định mức)
+        pk = to_num(grid_block(cd, "Bưu cục", "1."))
+        # bỏ dòng ghi chú dưới bảng (ô đầu là câu chữ, các ô số trống)
+        so_cot = [c for c in pk.columns if c != "Bưu Cục"]
+        out["peak"] = pk[pk[so_cot].notna().any(axis=1)].reset_index(drop=True) if so_cot else pk
+        t1 = cd.index[cd[0].str.startswith("1.")]
+        out["peak_tieu_de"] = re.sub(r"^1\.\s*", "", cd.iat[t1[0], 0]) if len(t1) else ""
+        # Bảng theo dõi từng ngày và %GTC nhân viên: dashboard tự tính từ sheet gốc (mọi ngày), không đọc khối 3, 4.
         out["params"] = {lb: grid_param(cd, lb) for lb in (
-            "%GTC tối thiểu", "Ngày bắt đầu đợt 10.10", "Số ngày xét đợt 10.10",
-            "Ngày bắt đầu theo dõi", "Số ngày xét nhân viên")}
-        out["params"].update({lb: grid_param(cd, lb, 7) for lb in (
-            "%GTC đạt thưởng", "Thưởng/người/ngày (đ)", "Đơn gán tối thiểu để tính thưởng")})
+            "%GTC tối thiểu", "Ngày mới nhất có dữ liệu", "Số ngày hiển thị ở bảng 3", "Số ngày xét nhân viên",
+            "Ngày bắt đầu theo dõi")}
+        out["params"] = {k: v for k, v in out["params"].items() if v}
     if not tu.empty:
         out["tuyen"] = to_num(grid_block(tu, "Bưu cục"))
         out["ngay_xem"] = grid_param(tu, "Ngày xem")
-    if not ns.empty:
-        out["ns_ngay"] = to_num(grid_block(ns, "Ngày", "1."))
-        # Ba cách tính số người cần cho ngày đỉnh (khối 2, 3, 4 của tab Tính nhân sự).
-        out["ns_can"] = bo_tong(to_num(grid_block(ns, "Bưu cục", "2.")))
-        out["ns_kb1010"] = bo_tong(to_num(grid_block(ns, "Bưu cục", "3.")))
-        out["ns_cap"] = bo_tong(to_num(grid_block(ns, "Bưu cục", "4.")))
+        out["tuyen_params"] = {lb: grid_param(tu, lb) for lb in (
+            "Tải tăng mạnh khi đơn gán gấp ngày thường", "Còn dư tải khi đơn gán dưới (so với ngưỡng bưu cục)",
+            "Kỳ thường từ ngày", "Số ngày", "Số ngày tính ngưỡng nhân viên")}
     if not cap.empty:
         # Bảng phẳng: Ngày | Thứ | <một cột mỗi bưu cục> | Tổng 3 BC | Ngày lấy | Loại → dạng dài.
         hd = list(cap.iloc[0])
@@ -6598,11 +8330,265 @@ def event_data() -> dict:
     return out
 
 
+# ── Event tính lại TỪ DỮ LIỆU GỐC cho mọi ngày (không chỉ khoảng cố định của sheet) ──────────────
+# Đã đối chiếu với tab Cao điểm 11.11 / Cảnh báo tuyến: cùng cách tính thì ra đúng số của sheet.
+def _so_nguyen(v, mac_dinh: int) -> int:
+    """Ô thông số kiểu số nguyên; trống hoặc không đọc được thì lấy mặc định (không lỗi int(NaN))."""
+    x = parse_num(v) if v is not None else np.nan
+    return int(x) if pd.notna(x) and x > 0 else mac_dinh
+
+
+def ev_hv_nv(ev: dict) -> dict[str, float]:
+    """Hàng về mỗi NV giao được theo bưu cục (dùng tính NV cần và làm ngưỡng tải của tuyến), tính ĐÚNG công thức
+    tab Tính nhân sự: GTC/NV trung bình tuần cao điểm ÷ %GTC trên hàng về của kỳ thường. Không lấy số hiển thị
+    của sheet vì CSV làm tròn (143 thay cho 143,42) làm lệch "NV cần" một người ở ngày sát ngưỡng."""
+    out: dict[str, float] = {}
+    pk = ev.get("peak")
+    c_dm = next((x for x in pk.columns if norm(x).startswith("hang ve nv dinh muc")), None) \
+        if pk is not None and not pk.empty else None
+    if c_dm:     # sheet mới: định mức hàng về/NV nhập tay ở khối 1 tab Vận hành hằng ngày
+        out = {norm(b): float(v) for b, v in zip(pk["Bưu Cục"], pk[c_dm]) if pd.notna(v) and v > 0}
+        if out:
+            return out
+    nsn, pr = ev.get("ns_ngay"), ev.get("ns_params", {})
+    tu = pd.to_datetime(pr.get("Ngày bắt đầu kỳ thường (làm mục tiêu %GTC)", ""), format="%d/%m/%Y", errors="coerce")
+    so = _so_nguyen(pr.get("Số ngày kỳ thường"), 0)
+    if nsn is not None and not nsn.empty and {"GTC", "NV đi giao"} <= set(nsn.columns) and pd.notna(tu) and so:
+        gnv = (nsn.assign(_r=nsn["GTC"] / nsn["NV đi giao"].where(nsn["NV đi giao"] > 0))
+                  .groupby(nsn["Bưu Cục"].map(norm))["_r"].mean())
+        den = tu + pd.Timedelta(days=so - 1)
+        ns = hr_daily(DF_NSGTC)
+        gtc = ns[(ns["Ngày"] >= tu) & (ns["Ngày"] <= den)].groupby(ns["Bưu cục"].map(norm))["GTC"].sum()
+        v = M_GTC[~M_GTC["Bưu Cục"].map(is_total_row) & (M_GTC["Ngày"] >= tu) & (M_GTC["Ngày"] <= den)]
+        vol = v.groupby(v["Bưu Cục"].map(norm))["Trọng Số"].sum()
+        for b, r in gnv.items():
+            ty_le = gtc.get(b, 0) / vol.get(b, 0) if vol.get(b, 0) else 0
+            if pd.notna(r) and r > 0 and ty_le > 0:
+                out[b] = float(r / ty_le)
+    if not out:      # thiếu số để tính lại: dùng số hiển thị của sheet (khối 1 tab Cao điểm)
+        pk = ev.get("peak")
+        c = next((x for x in pk.columns if norm(x).startswith("hang ve nv")), None) if pk is not None and not pk.empty else None
+        if c:
+            out = {norm(b): float(v) for b, v in zip(pk["Bưu Cục"], pk[c]) if pd.notna(v) and v > 0}
+    return out
+
+
+def ev_ngay_df(ev: dict, gtc_min: float) -> pd.DataFrame:
+    """Mỗi bưu cục mỗi ngày: Hàng về (Volume sheet GTC tổng), Đơn gán / GTC / NV đi giao (sheet Năng suất
+    nhân viên), Chưa gán, %GTC, Đơn gán/NV, NV cần (= hàng về ÷ hàng về mỗi NV, làm tròn lên), Cảnh báo."""
+    ns = hr_daily(DF_NSGTC)
+    ns = ns[ns["Gán"] > 0]
+    g_ns = ns.groupby(["Ngày", "Bưu cục"]).agg(**{"Đơn gán": ("Gán", "sum"), "GTC": ("GTC", "sum"),
+                                                  "NV đi giao": ("MaNV", "nunique")})
+    v = M_GTC[~M_GTC["Bưu Cục"].map(is_total_row)]
+    g_v = v.groupby(["Ngày", "Bưu Cục"])["Trọng Số"].sum().rename("Hàng về (Volume)")
+    g_v.index = g_v.index.set_names(["Ngày", "Bưu cục"])
+    d = pd.concat([g_v, g_ns], axis=1).reset_index().rename(columns={"Bưu cục": "Bưu Cục"})
+    if d.empty:
+        return d
+    d[["Đơn gán", "GTC", "NV đi giao"]] = d[["Đơn gán", "GTC", "NV đi giao"]].fillna(0)
+    d = d[(d["Hàng về (Volume)"].fillna(0) > 0) | (d["Đơn gán"] > 0)]
+    d["Chưa gán"] = (d["Hàng về (Volume)"] - d["Đơn gán"]).clip(lower=0)
+    d["%GTC"] = np.where(d["Đơn gán"] > 0, d["GTC"] / d["Đơn gán"].where(d["Đơn gán"] > 0) * 100, np.nan)
+    d["Đơn gán/NV"] = np.where(d["NV đi giao"] > 0, d["Đơn gán"] / d["NV đi giao"].where(d["NV đi giao"] > 0), np.nan)
+    hv = ev_hv_nv(ev)
+    d["NV cần"] = [np.ceil(x / hv[norm(b)]) if norm(b) in hv and pd.notna(x) else np.nan
+                   for x, b in zip(d["Hàng về (Volume)"], d["Bưu Cục"])]
+
+    def canh_bao(r) -> str:
+        cb = []
+        if pd.notna(r["NV cần"]) and r["NV cần"] > r["NV đi giao"]:
+            cb.append(f"Thiếu {int(r['NV cần'] - r['NV đi giao'])} NV")
+        if pd.notna(r["%GTC"]) and r["%GTC"] < gtc_min:
+            cb.append("GTC thấp")
+        return ", ".join(cb) or "Ổn"
+    d["Cảnh báo"] = d.apply(canh_bao, axis=1)
+    cols = ["Ngày", "Bưu Cục", "Hàng về (Volume)", "Chưa gán", "Đơn gán", "GTC", "%GTC", "NV đi giao",
+            "Đơn gán/NV", "NV cần", "Cảnh báo"]
+    return d[cols].sort_values(["Ngày", "Bưu Cục"]).reset_index(drop=True)
+
+
+def ev_tuyen_params(ev: dict) -> dict:
+    """Thông số cảnh báo tuyến (tab Cảnh báo tuyến), có giá trị mặc định nếu sheet thiếu."""
+    tp = ev.get("tuyen_params", {})
+    tang = parse_num(tp.get("Tải tăng mạnh khi đơn gán gấp ngày thường", "")) or 130.0
+    du = parse_num(tp.get("Còn dư tải khi đơn gán dưới (so với ngưỡng bưu cục)", "")) or 60.0
+    tu = pd.to_datetime(tp.get("Kỳ thường từ ngày", ""), format="%d/%m/%Y", errors="coerce")
+    so = _so_nguyen(tp.get("Số ngày"), 14)
+    # Sheet mới: kỳ thường = <so> ngày liền trước ngày xem (B8 = ngày xem − số ngày); ngưỡng tải riêng từng NV
+    # = đơn gán cao nhất trong <ng> ngày trước ngày xem mà vẫn đạt %GTC tối thiểu.
+    ng = _so_nguyen(tp.get("Số ngày tính ngưỡng nhân viên"), 0)
+    return {"tang": tang, "du": du, "tu": tu, "so": so, "nguong_ngay": ng, "lui": bool(ng) or pd.isna(tu)}
+
+
+def ev_nguong_nv(d: pd.DataFrame, ngay, so_ngay: int, gtc_min: float) -> pd.Series:
+    """Ngưỡng tải riêng từng nhân viên (MaNV -> đơn): đơn gán cao nhất trong <so_ngay> ngày TRƯỚC `ngay` mà %GTC
+    ngày đó vẫn đạt mức tối thiểu (MAXIFS của tab Cảnh báo tuyến). `d` cần cột MaNV, Ngày, Gán, GTC."""
+    if not so_ngay or d is None or d.empty:
+        return pd.Series(dtype=float)
+    ngay = pd.Timestamp(ngay)
+    w = d[(d["Ngày"] >= ngay - pd.Timedelta(days=so_ngay)) & (d["Ngày"] < ngay)]
+    w = w.groupby(["MaNV", "Ngày"])[["Gán", "GTC"]].sum().reset_index()
+    w = w[(w["Gán"] > 0) & (w["GTC"] / w["Gán"].where(w["Gán"] > 0) * 100 >= gtc_min - 1e-9)]
+    return w.groupby("MaNV")["Gán"].max()
+
+
+def ev_du_bao(ev: dict, gtc_min: float) -> dict:
+    """Dự báo nhân sự cho các ngày SAU ngày mới nhất có số liệu năng suất (n0).
+
+    Hàng về ngày D = đơn nhập mới ngày D (Capacity, lần lấy dự báo mới nhất) + đơn GTB ngày D-1 (đơn gán − GTC:
+    giao thất bại thì hôm sau phải gán giao lại). Đã đối chiếu số thực: lệch TB 11% (chỉ lấy đơn nhập: lệch 27%).
+    - Ngày mai (n0 + 1): GTB là số thực của n0. Các ngày sau: GTB ước = hàng về dự kiến × tỷ lệ GTB 7 ngày gần nhất.
+    - NV cần = hàng về dự kiến ÷ định mức hàng về/NV của bưu cục, làm tròn lên.
+    - Từng nhân viên ngày mai: GTB của chính người đó hôm nay (quay lại tuyến) + phần đơn nhập mới chia theo tỷ trọng
+      đơn gán 7 ngày gần nhất của người đó trong bưu cục (chỉ tính người có đi giao hôm nay). So với ngưỡng tải riêng
+      (đơn gán cao nhất 30 ngày mà vẫn đạt %GTC tối thiểu; chưa có thì định mức bưu cục).
+    Trả về {"n0", "bc": theo ngày × bưu cục, "nv": từng nhân viên ngày mai, "nguon": cách lấy đơn nhập ngày mai}."""
+    rong = {"n0": pd.NaT, "bc": pd.DataFrame(), "nv": pd.DataFrame(), "nguon": {}}
+    ns = hr_daily(DF_NSGTC)
+    ns = ns[ns["Gán"] > 0]
+    cap, hv = ev.get("capacity"), ev_hv_nv(ev)
+    if ns.empty or cap is None or cap.empty or not hv:
+        return rong
+    n0 = pd.Timestamp(ns["Ngày"].max())
+    hom = ns[ns["Ngày"] == n0]
+    w7 = ns[(ns["Ngày"] > n0 - pd.Timedelta(days=7)) & (ns["Ngày"] <= n0)]
+    cap = cap.copy()
+    cap["_lay"] = pd.to_datetime(cap["Ngày lấy"], format="%d/%m/%Y", errors="coerce")
+    thuc = cap[cap["Loại"] == "Thực"]
+    fc = cap[cap["Loại"] != "Thực"]
+    fc = fc[(fc["_lay"] == fc["_lay"].max()) & (fc["Ngày"] > n0)] if not fc.empty else fc
+    lay_moi = fc["_lay"].max() if not fc.empty else pd.NaT
+    ngay_fc = sorted(set(fc["Ngày"]) | {n0 + pd.Timedelta(days=1)})
+    # chỉ lấy chuỗi ngày LIỀN NHAU từ ngày mai (thiếu một ngày thì không tính được GTB chuyển sang các ngày sau)
+    lien = []
+    for i, d in enumerate(ngay_fc):
+        if d != n0 + pd.Timedelta(days=i + 1):
+            break
+        lien.append(d)
+    hang, nguon = [], {}
+    for bc, h in hom.groupby("Bưu cục"):
+        dm = hv.get(norm(bc))
+        if not dm:
+            continue
+        gtb = float((h["Gán"] - h["GTC"]).clip(lower=0).sum())
+        w = w7[w7["Bưu cục"] == bc]
+        ty_gtb = float((w["Gán"] - w["GTC"]).clip(lower=0).sum() / w["Gán"].sum()) if w["Gán"].sum() else 0.0
+        t_bc = thuc[thuc["Bưu Cục"].map(norm) == norm(bc)].sort_values("Ngày")
+        f_bc = fc[fc["Bưu Cục"].map(norm) == norm(bc)].groupby("Ngày")["Đơn nhập"].sum()
+        for i, d in enumerate(lien):
+            if d in f_bc.index and pd.notna(f_bc[d]):
+                dn, ng = float(f_bc[d]), f"dự báo lấy {lay_moi:%d/%m}"
+            elif i == 0 and not t_bc.empty:
+                dn, ng = float(t_bc["Đơn nhập"].tail(7).mean()), "TB 7 ngày thực tế gần nhất (chưa có dự báo)"
+            else:
+                break
+            if i == 0:
+                nguon[bc] = ng
+            hv_d = dn + gtb
+            hang.append({"Ngày": d, "Bưu Cục": bc, "Đơn nhập": dn, "GTB chuyển sang": gtb, "Hàng về dự kiến": hv_d,
+                         "NV cần": float(np.ceil(hv_d / dm)), "NV hiện có": float(h["MaNV"].nunique()),
+                         "Ngày mai": i == 0})
+            gtb = hv_d * ty_gtb
+    bc_df = pd.DataFrame(hang)
+    if bc_df.empty:
+        return {**rong, "n0": n0}
+    # ── Từng nhân viên, ngày mai ──
+    d1 = lien[0]
+    so_ng = ev_tuyen_params(ev)["nguong_ngay"] or 30
+    nguong = ev_nguong_nv(ns, d1, so_ng, gtc_min)
+    nv_rows = []
+    for bc, h in hom.groupby("Bưu cục"):
+        r_bc = bc_df[(bc_df["Bưu Cục"] == bc) & (bc_df["Ngày"] == d1)]
+        if r_bc.empty:
+            continue
+        dn = float(r_bc["Đơn nhập"].iloc[0])
+        w = w7[(w7["Bưu cục"] == bc) & w7["MaNV"].isin(h["MaNV"])]
+        tong7 = w.groupby("MaNV")["Gán"].sum()
+        g7 = w.groupby("MaNV")[["Gán", "GTC"]].sum()
+        for _, r in h.iterrows():
+            ty_trong = float(tong7.get(r["MaNV"], 0) / tong7.sum()) if tong7.sum() else 1 / len(h)
+            gtb_nv = max(float(r["Gán"] - r["GTC"]), 0.0)
+            moi = ty_trong * dn
+            gtc7 = (float(g7.loc[r["MaNV"], "GTC"] / g7.loc[r["MaNV"], "Gán"] * 100)
+                    if r["MaNV"] in g7.index and g7.loc[r["MaNV"], "Gán"] else np.nan)
+            ng = nguong.get(r["MaNV"], np.nan)
+            nv_rows.append({"Bưu Cục": bc, "MaNV": r["MaNV"], "Nhân viên": r["Nhân viên"],
+                            "Gán hôm nay": float(r["Gán"]), "GTC hôm nay": float(r["GTC"]),
+                            "GTB chuyển sang": gtb_nv, "Đơn mới dự kiến": moi, "Dự kiến gán": gtb_nv + moi,
+                            "Ngưỡng": float(ng) if pd.notna(ng) else float(hv.get(norm(bc), np.nan)),
+                            "Ngưỡng riêng": pd.notna(ng), "%GTC 7 ngày": gtc7})
+    nv = pd.DataFrame(nv_rows)
+    if not nv.empty:
+        nv["Tải so với ngưỡng"] = nv["Dự kiến gán"] / nv["Ngưỡng"].where(nv["Ngưỡng"] > 0) * 100
+        nv["GTB dự kiến"] = nv["Dự kiến gán"] * (1 - nv["%GTC 7 ngày"].fillna(gtc_min) / 100)
+        co_qua = set(nv.loc[nv["Tải so với ngưỡng"] > 100, "Bưu Cục"])
+
+        def nhan(r) -> str:
+            t = r["Tải so với ngưỡng"]
+            if pd.isna(t):
+                return "Chưa có ngưỡng"
+            if t > 100:
+                return "Quá tải" + (" (GTC thấp)" if pd.notna(r["%GTC 7 ngày"]) and r["%GTC 7 ngày"] < gtc_min else "")
+            if t >= 90:
+                return "Sát ngưỡng"
+            if t < 60 and r["Bưu Cục"] in co_qua:
+                return "Còn dư tải"
+            return "Ổn"
+        nv["Cảnh báo"] = nv.apply(nhan, axis=1)
+    return {"n0": n0, "bc": bc_df, "nv": nv, "nguon": nguon}
+
+
+def chuyen_don(nv: pd.DataFrame) -> list[str]:
+    """Gợi ý chuyển đơn ngày mai trong từng bưu cục: người quá tải (dự kiến gán > ngưỡng) chuyển phần vượt sang
+    người còn dư nhiều nhất; người nhận chỉ nhận tới 90% ngưỡng của mình. Trả các dòng HTML."""
+    out = []
+    if nv is None or nv.empty:
+        return out
+    ten = lambda r: esc(str(r["Nhân viên"]).split(" · ")[-1])   # noqa: E731
+    for bc, x in nv.groupby("Bưu Cục"):
+        x = x.dropna(subset=["Ngưỡng"])
+        qua = x[x["Dự kiến gán"] > x["Ngưỡng"]].assign(du=lambda d: d["Dự kiến gán"] - d["Ngưỡng"]) \
+            .sort_values("du", ascending=False)
+        if qua.empty:
+            continue
+        nhan = x[x["Dự kiến gán"] < x["Ngưỡng"] * 0.9].assign(con=lambda d: d["Ngưỡng"] * 0.9 - d["Dự kiến gán"]) \
+            .sort_values("con", ascending=False)
+        con = dict(zip(nhan.index, nhan["con"]))
+        da_nhan = {i: 0.0 for i in nhan.index}
+        dong = []
+        for _, q in qua.iterrows():
+            can = float(q["du"])
+            chuyen = []
+            for i in sorted(con, key=lambda k: -con[k]):
+                if can < 1:
+                    break
+                lay = min(can, con[i])
+                if lay < 1:
+                    continue
+                con[i] -= lay
+                da_nhan[i] += lay
+                can -= lay
+                r = nhan.loc[i]
+                chuyen.append(f"<b>~{fmt_int(round(lay))}</b> đơn sang <b>{ten(r)}</b> "
+                              f"({fmt_int(r['Dự kiến gán'])} → {fmt_int(r['Dự kiến gán'] + da_nhan[i])}/{fmt_int(r['Ngưỡng'])})")
+            txt = (f"<b>{ten(q)}</b> dự kiến {fmt_int(q['Dự kiến gán'])}/{fmt_int(q['Ngưỡng'])} đơn, vượt "
+                   f"<b>{fmt_int(q['du'])}</b>: " + ("chuyển " + ", ".join(chuyen) if chuyen else "không còn người dư tải"))
+            if can >= 1:
+                txt += f" · còn <b>~{fmt_int(round(can))}</b> đơn chưa có người nhận (cần thêm người hoặc chuyến 3)"
+            dong.append(txt)
+        out.append(f"<div class='ghn-alert danger'><span class='a-tag tag-danger'>CHUYỂN ĐƠN</span>"
+                   f"<b>{esc(str(bc).replace('(QBI) ', ''))}</b> · {len(qua)} người dự kiến quá tải"
+                   + "".join(f"<br>• {d}" for d in dong) + "</div>")
+    return out
+
+
 def event_page() -> None:
     ev = event_data()
     if ev["loi"]:
         st.error("Không đọc được: " + "; ".join(f"{k}: {v}" for k, v in ev["loi"].items()))
-    with st.columns([1.1, 2.9])[0]:
+    f1, f2 = st.columns([1.1, 2.9])
+    with f1:
         bc_ev = st.selectbox("Bưu cục", ALL_BC, key="bc_ev")
 
     def theo_bc(df):
@@ -6612,280 +8598,330 @@ def event_page() -> None:
         df = only_bc(df, USER_BC) if USER_BC else df
         return df if bc_ev == "Tất cả" else df[df["Bưu Cục"].map(norm) == norm(bc_ev)]
 
-    p = ev.get("params", {})
+    # Thông số đợt (bỏ các thông số tiền thưởng: trang không tính thưởng)
+    p = {k: v for k, v in ev.get("params", {}).items() if "thuong" not in norm(k)}
     gtc_min = parse_num(p.get("%GTC tối thiểu", "70%")) or 70.0
-    so = st.column_config.NumberColumn(format="localized")
-    pct = st.column_config.NumberColumn(format="%.1f%%")
+    # Theo dõi MỌI ngày có dữ liệu (tính từ sheet gốc), mặc định từ ngày bắt đầu theo dõi tới ngày mới nhất.
+    ngay_all = theo_bc(ev_ngay_df(ev, gtc_min))
+    ns_max = (pd.Timestamp(ngay_all["Ngày"].max()) if not ngay_all.empty else REF_DATE)
+    # Mặc định: số ngày hiển thị của sheet (31 ngày gần nhất); sheet cũ có "Ngày bắt đầu theo dõi" thì từ ngày đó.
+    bd = pd.to_datetime(p.get("Ngày bắt đầu theo dõi", ""), format="%d/%m/%Y", errors="coerce")
+    if pd.isna(bd):
+        bd = ns_max - pd.Timedelta(days=_so_nguyen(p.get("Số ngày hiển thị ở bảng 3"), 31) - 1)
+    with f2:
+        a_ev, b_ev = date_range_picker("Khoảng ngày theo dõi", bd, ns_max, "date_ev", max_d=ns_max)
+    ky_ev = fmt_ky(a_ev, b_ev)
+    ngay_df = ngay_all[(ngay_all["Ngày"] >= a_ev) & (ngay_all["Ngày"] <= b_ev)] if not ngay_all.empty else ngay_all
+    db = ev_du_bao(ev, gtc_min)
+    db_bc, db_nv = theo_bc(db["bc"]), theo_bc(db["nv"])
 
-    tabs_ev = ['Nhân sự ngày đỉnh', 'Đơn nhập (Capacity)', 'Theo dõi từng ngày', 'Cảnh báo tuyến',
-               '%GTC nhân viên', 'Năng suất tuần cao điểm']
+    def du_bao_mai(bcf: pd.DataFrame, nvf: pd.DataFrame) -> None:
+        """Ngày mai: hàng về dự kiến, NV cần và nhân viên có nguy cơ quá tải (đơn gán dự kiến vượt ngưỡng)."""
+        if bcf.empty:
+            return
+        mai = bcf[bcf["Ngày mai"]]
+        d1 = pd.Timestamp(mai["Ngày"].iloc[0])
+        section(f"Dự báo ngày mai {d1:%d/%m/%Y} — nhân viên có nguy cơ quá tải")
+        n_hv, n_dn, n_gtb = mai["Hàng về dự kiến"].sum(), mai["Đơn nhập"].sum(), mai["GTB chuyển sang"].sum()
+        can, co = mai["NV cần"].sum(), mai["NV hiện có"].sum()
+        qua = nvf[nvf["Cảnh báo"].str.startswith("Quá tải")] if not nvf.empty else nvf
+        sat = nvf[nvf["Cảnh báo"] == "Sát ngưỡng"] if not nvf.empty else nvf
+        ky_mai = f"Ngày {d1:%d/%m/%Y}"
+        k1, k2, k3, k4 = st.columns(4)
+        for col, (tt, v, sub, acc) in zip((k1, k2, k3, k4), (
+                ("Hàng về dự kiến (đơn)", fmt_int(n_hv),
+                 f"đơn nhập {fmt_int(n_dn)} + GTB hôm nay {fmt_int(n_gtb)}", True),
+                ("NV cần (người)", fmt_int(can),
+                 f"{db['n0']:%d/%m} có {fmt_int(co)} NV đi giao · " + (f"thiếu {fmt_int(can - co)}" if can > co
+                                                                      else f"thừa {fmt_int(co - can)}" if co > can
+                                                                      else "vừa đủ"), can > co),
+                ("NV quá tải dự kiến", f"{len(qua)}/{len(nvf)}",
+                 (f"vượt ngưỡng tổng {fmt_int((qua['Dự kiến gán'] - qua['Ngưỡng']).sum())} đơn"
+                  if len(qua) else "không có ai vượt ngưỡng") + (f" · {len(sat)} sát ngưỡng" if len(sat) else ""),
+                 len(qua) > 0),
+                ("GTB dự kiến (đơn)", fmt_int(nvf["GTB dự kiến"].sum()) if not nvf.empty else "—",
+                 "theo %GTC 7 ngày của từng người, chuyển sang ngày kia", False))):
+            with col:
+                st.markdown(metric_card(tt, v, None, sub=sub, accent=acc, ky=ky_mai), unsafe_allow_html=True)
+        if nvf.empty:
+            return
+        # ── Danh sách hành động: chuyển đơn từ người quá tải sang người còn dư trong cùng bưu cục ──
+        st.markdown(f"<div class='card-group'>Việc cần làm cho ngày {d1:%d/%m}</div>", unsafe_allow_html=True)
+        ds_viec = chuyen_don(nvf)
+        if not ds_viec:
+            st.markdown("<div class='ghn-alert ok'><span class='a-tag tag-ok'>ỔN</span>Không có nhân viên nào dự kiến "
+                        "quá tải ngày mai.</div>", unsafe_allow_html=True)
+        for v in ds_viec:
+            st.markdown(v, unsafe_allow_html=True)
+        g = nvf.sort_values("Tải so với ngưỡng", na_position="first")
+        mau_cb = {"Quá tải": DANGER, "Sát ngưỡng": ACCENT, "Còn dư tải": SUCCESS}
+        mau = [next((m for k, m in mau_cb.items() if c.startswith(k)), PRIMARY) for c in g["Cảnh báo"]]
+        ten = g["Nhân viên"].map(esc)
+        fig = go.Figure()
+        fig.add_trace(go.Bar(y=ten, x=g["GTB chuyển sang"], orientation="h", name="GTB hôm nay gán lại",
+                             marker_color="#F4A3A8",
+                             hovertemplate="%{y}<br>GTB hôm nay gán lại %{x:,.0f} đơn<extra></extra>"))
+        fig.add_trace(go.Bar(y=ten, x=g["Đơn mới dự kiến"], orientation="h", name="Đơn nhập mới (dự kiến)",
+                             marker_color=mau,
+                             text=[f"{fmt_int(v)}/{fmt_int(n)} · {c.replace(' (GTC thấp)', '*')}" if pd.notna(n)
+                                   else f"{fmt_int(v)} · {c}" for v, n, c in zip(g["Dự kiến gán"], g["Ngưỡng"],
+                                                                                g["Cảnh báo"])],
+                             textposition="outside", cliponaxis=False, textfont=dict(size=11),
+                             customdata=np.stack([g["Dự kiến gán"], g["Ngưỡng"], g["%GTC 7 ngày"].fillna(-1),
+                                                  g["Gán hôm nay"], g["GTC hôm nay"],
+                                                  g["Tải so với ngưỡng"].fillna(0), g["Cảnh báo"]], axis=-1),
+                             hovertemplate="%{y}<br>Đơn mới dự kiến %{x:,.0f}<br><b>Dự kiến gán %{customdata[0]:,.0f}"
+                                           "</b> · ngưỡng %{customdata[1]:,.0f} (%{customdata[5]:.0f}%)<br>"
+                                           "<b>%{customdata[6]}</b><br>Hôm nay gán %{customdata[3]:,.0f}, "
+                                           "GTC %{customdata[4]:,.0f}<br>%GTC 7 ngày %{customdata[2]:.1f}%"
+                                           "<extra></extra>"))
+        fig.add_trace(go.Scatter(y=ten, x=g["Ngưỡng"], mode="markers", name="Ngưỡng tải",
+                                 marker=dict(symbol="line-ns", size=16, line=dict(width=2, color=TEXT)),
+                                 hovertemplate="%{y}<br>Ngưỡng %{x:,.0f} đơn<extra></extra>"))
+        x_max = float(np.nanmax(np.r_[g["Dự kiến gán"].to_numpy(dtype=float), g["Ngưỡng"].to_numpy(dtype=float)]))
+        fig.update_layout(barmode="stack", height=max(380, 26 * len(g) + 150), bargap=0.3,
+                          title="Đơn gán dự kiến so với ngưỡng tải",
+                          legend=dict(orientation="h", y=-0.06 if len(g) > 20 else -0.15),
+                          margin=dict(l=10, r=30, t=70, b=60))
+        fig.update_xaxes(range=[0, x_max * 1.55 or 1], title_text="Đơn")
+        fig.update_yaxes(automargin=True, tickfont=dict(size=11))
+        with st.expander(f"Biểu đồ đơn gán dự kiến từng nhân viên ({len(g)} người)", key="exp_ev_bd_nv"):
+            plot_chart(fig, ky=ky_mai, width="stretch")
+        nguon = sorted({v for k, v in db["nguon"].items() if k in set(mai["Bưu Cục"])})
+        with st.expander("Cách tính dự báo ngày mai", key="exp_ev_cach_tinh"):
+            st.markdown(
+            "Nhãn: đơn gán dự kiến/ngưỡng tải · cảnh báo (* là %GTC 7 ngày dưới mức tối thiểu); chạm vào cột để "
+            "xem chi tiết. Dự kiến gán của một nhân viên = đơn GTB hôm nay của chính người đó (gán giao lại trên tuyến) + phần đơn "
+            "nhập mới của bưu cục chia theo tỷ trọng đơn gán 7 ngày gần nhất của người đó. Ngưỡng tải = đơn gán cao "
+            f"nhất 30 ngày qua mà vẫn đạt %GTC ≥ {kpi_txt(gtc_min)}% (chưa có thì lấy định mức bưu cục). "
+            "Quá tải: vượt ngưỡng · Sát ngưỡng: từ 90% · Còn dư tải: dưới 60% khi bưu cục có người quá tải, nhận đơn "
+            "chuyển sang. Đơn nhập ngày mai: " + ("; ".join(nguon) or "—") + ". Thử trên 40 ngày gần nhất: sai số TB "
+            "khoảng 19% mỗi người (lấy luôn số gán hôm nay: 23%). Gợi ý chuyển đơn: người quá tải chuyển phần vượt "
+            "ngưỡng sang người cùng bưu cục còn dư nhiều nhất, người nhận được nhận tới 90% ngưỡng của mình "
+            "(không thành sát ngưỡng).")
+
+    # Tab đầu: Capacity (đơn nhập thực tế + dự báo) và nhân sự cần theo từng ngày; bỏ tab Đơn nhập riêng.
+    tabs_ev = ['Capacity - Nhân sự Cần', 'Nhận định AI']
+    T_NGAY, T_AI = range(2)
     t = st.tabs(tabs_ev, key="tabs_ev", default=goto_tab("van_hanh_event", tabs_ev))
 
-    # ── 1. Nhân sự cần cho ngày đỉnh: so sánh 3 cách tính ───────────────────
-    with t[0]:
-        section(ev.get("tieu_de", "Theo dõi cao điểm") + " — nhân sự cần cho ngày đỉnh")
-        # (khóa, tên, giải thích ngắn, cột NV cần) — đúng thứ tự khối 2, 3, 4 của tab Tính nhân sự.
-        cach = [("ns_can", "Theo hàng về đỉnh 10.10", "hàng về ngày đỉnh đợt 10.10 ÷ GTC/NV", "NV cần"),
-                ("ns_kb1010", "Đơn nhập × hệ số 10.10", "đơn nhập thực tế × hệ số cao điểm 10.10", "NV cần"),
-                ("ns_cap", "Theo Capacity dự báo", "đơn nhập dự báo ngày cao nhất ÷ GTC/NV",
-                 "NV cần ngày cao nhất")]
-        bang = {k: theo_bc(ev.get(k)) for k, *_ in cach}
-        bang = {k: v for k, v in bang.items() if v is not None and not v.empty}
-        if not bang:
-            note("Chưa đọc được các bảng tính nhân sự (tab Tính nhân sự).")
-        else:
-            co = next(iter(bang.values()))
-            nv_co = float(co["NV hiện có"].sum()) if "NV hiện có" in co else np.nan
-            cols = st.columns(len(cach) + 1)
-            with cols[0]:
-                st.markdown(metric_card("NV hiện có", f"{nv_co:,.0f}", None, sub="đi giao 7 ngày qua"),
-                            unsafe_allow_html=True)
-            for col, (k, ten, giai_thich, c_can) in zip(cols[1:], cach):
-                b = bang.get(k)
-                if b is None or c_can not in b:
-                    continue
-                can, thieu = float(b[c_can].sum()), float(b[c_can].sum()) - nv_co
-                with col:
-                    st.markdown(metric_card(
-                        f"Cần — {ten}", f"{can:,.0f}", None, accent=thieu > 0,
-                        sub=(f"thiếu {thieu:,.0f} người" if thieu > 0 else "đủ người") + f" · {giai_thich}"),
-                        unsafe_allow_html=True)
-
-            fig = go.Figure()
-            fig.add_trace(go.Bar(x=co["Bưu Cục"], y=co["NV hiện có"], name="NV hiện có",
-                                 marker_color=PRIMARY_SOFT, text=co["NV hiện có"].map(lambda v: f"{v:,.0f}"),
-                                 textposition="outside"))
-            for (k, ten, _, c_can), mau in zip(cach, (PRIMARY, ACCENT, SUCCESS)):
-                b = bang.get(k)
-                if b is None or c_can not in b:
-                    continue
-                fig.add_trace(go.Bar(x=b["Bưu Cục"], y=b[c_can], name=f"Cần — {ten}", marker_color=mau,
-                                     text=b[c_can].map(lambda v: f"{v:,.0f}"), textposition="outside"))
-            ymax = max(float(b[c].max()) for k, *_, c in cach if (b := bang.get(k)) is not None and c in b)
-            fig.update_layout(barmode="group", height=380, title="Nhân viên hiện có và cần cho ngày đỉnh")
-            fig.update_yaxes(title_text="Nhân viên", range=[0, max(ymax, float(co["NV hiện có"].max())) * 1.3])
-            plot_chart(fig, ky=ev.get("tieu_de") or "Ngày đỉnh", width="stretch")
-
-            for k, ten, giai_thich, _ in cach:
-                b = bang.get(k)
-                if b is None:
-                    continue
-                section(f"{ten} ({giai_thich})")
-                hien = b.copy()
-                c_th = next((c for c in hien.columns if c.startswith("Thiếu")), None)
-                if c_th:
-                    hien[c_th] = hien[c_th].map(lambda v: f"Thiếu {v:,.0f}" if v > 0 else
-                                                ("Đủ" if v == 0 else f"Thừa {-v:,.0f}"))
-                    hien = hien.rename(columns={c_th: "Tình trạng"})
-                st.dataframe(hien, hide_index=True, width="stretch", column_config={
-                    c: (pct if "%" in c else so) for c in hien.columns
-                    if c not in ("Bưu Cục", "Tình trạng", "Ngày cao nhất")})
-        peak = theo_bc(ev.get("peak"))
-        if peak is not None and not peak.empty:
-            section("Dự báo sản lượng đỉnh theo đợt 10.10")
-            st.dataframe(peak, hide_index=True, width="stretch",
-                         column_config={k: so for k in peak.columns if k != "Bưu Cục"})
-        if p:
-            with st.expander("Thông số đợt", key="exp_ev_params"):
-                st.markdown("\n".join(f"- **{esc(k)}:** {esc(v)}" for k, v in p.items() if v))
-
-    # ── 2. Đơn nhập từng ngày (Capacity nhập BC) ────────────────────────────
-    with t[1]:
+    # ── Đơn nhập từng ngày (Capacity nhập BC) ────────────────────────────
+    with t[T_NGAY]:
+        du_bao_mai(db_bc, db_nv)          # việc cần làm cho ngày mai đứng đầu trang
         cap = theo_bc(ev.get("capacity"))
-        section("Đơn nhập bưu cục theo ngày — thực tế và dự báo")
+        section(f"Capacity — đơn nhập bưu cục theo ngày, thực tế và dự báo · từ {a_ev:%d/%m/%Y}")
         if cap is None or cap.empty:
             note("Chưa đọc được tab Capacity nhập BC.")
         else:
-            thuc, du_bao = cap[cap["Loại"] == "Thực"], cap[cap["Loại"] != "Thực"]
+            cap = cap.copy()
+            cap["_lay"] = pd.to_datetime(cap["Ngày lấy"], format="%d/%m/%Y", errors="coerce")
+            thuc_all = cap[cap["Loại"] == "Thực"]
+            fc = cap[cap["Loại"] != "Thực"]
+            # Chỉ dùng DỰ BÁO CỦA LẦN LẤY MỚI NHẤT và chỉ những ngày sau ngày thực cuối; dự báo các lần lấy cũ
+            # (vd. 13–15/11 lấy ngày 13/11) đã quá hạn: không vẽ chung đường, không đưa vào ô số.
+            ngay_thuc_cuoi = thuc_all["Ngày"].max() if not thuc_all.empty else pd.NaT
+            lay_moi = fc["_lay"].max() if not fc.empty else pd.NaT
+            du_bao = fc[(fc["_lay"] == lay_moi) & ((fc["Ngày"] > ngay_thuc_cuoi) if pd.notna(ngay_thuc_cuoi) else True)]
+            cu = fc[~fc.index.isin(du_bao.index)]
+            thieu_thuc = sorted(set(cu["Ngày"]) - set(thuc_all["Ngày"]))
+            # Theo khoảng ngày theo dõi: thực tế trong [từ ngày, đến ngày]; dự báo luôn hiện (ngày tương lai).
+            thuc = thuc_all[(thuc_all["Ngày"] >= a_ev) & (thuc_all["Ngày"] <= b_ev)]
             g_thuc = thuc.groupby("Ngày")["Đơn nhập"].sum()
             g_db = du_bao.groupby("Ngày")["Đơn nhập"].sum()
+            fig = go.Figure()
+            ngay_du = (pd.date_range(thuc["Ngày"].min(), thuc["Ngày"].max(), freq="D")
+                       if not thuc.empty else pd.DatetimeIndex([]))
+            for (bc, g), mau0 in zip(cap.groupby("Bưu Cục"), CAT * 2):
+                mau = mau_bc(bc) or mau0
+                gt = (thuc[thuc["Bưu Cục"] == bc].groupby("Ngày")["Đơn nhập"].sum()
+                      .reindex(ngay_du))                  # ngày thiếu số thực -> NaN: đường đứt, không nối chéo
+                gd = du_bao[du_bao["Bưu Cục"] == bc].groupby("Ngày")["Đơn nhập"].sum()
+                fig.add_trace(go.Scatter(x=gt.index, y=gt.values, name=f"{bc} (thực)", connectgaps=False,
+                                         mode="lines+markers+text", legendgroup=bc, line=dict(color=mau),
+                                         text=key_labels(gt.values, fmt_int), textposition="top center",
+                                         textfont=dict(color=mau, **LABEL_FONT), cliponaxis=False,
+                                         hovertemplate="%{x|%d/%m}<br>" + bc + " thực %{y:,.0f} đơn<extra></extra>"))
+                if not gd.empty:
+                    # nối từ điểm thực cuối (nếu sát ngày dự báo đầu) để đường liền, phần dự báo nét đứt
+                    noi = gt.dropna()
+                    noi = noi.tail(1) if len(noi) and (gd.index.min() - noi.index.max()).days <= 1 else noi.iloc[0:0]
+                    gd2 = pd.concat([noi, gd])
+                    fig.add_trace(go.Scatter(x=gd2.index, y=gd2.values, name=f"{bc} (dự báo)",
+                                             mode="lines+markers+text", legendgroup=bc,
+                                             line=dict(dash="dash", color=mau),
+                                             text=[""] * len(noi) + key_labels(gd.values, fmt_int),
+                                             textposition="top center", textfont=dict(color=mau, **LABEL_FONT),
+                                             cliponaxis=False,
+                                             hovertemplate="%{x|%d/%m}<br>" + bc + " dự báo %{y:,.0f} đơn<extra></extra>"))
+            if len(g_db):
+                fig.add_vline(x=g_db.index.min() - pd.Timedelta(hours=12), line_color=MUTED, line_dash="dot")
+                fig.add_annotation(x=g_db.index.min(), y=1, yref="paper", xanchor="left", showarrow=False,
+                                   text=f"Dự báo (lấy {lay_moi:%d/%m})", font=dict(size=11, color=MUTED))
+            dinh_db = (f" · dự báo cao nhất {fmt_int(g_db.max())} đơn ngày {g_db.idxmax():%d/%m}, gấp "
+                       f"{g_db.max() / g_thuc.mean():.2f} lần TB thực tế" if len(g_db) and len(g_thuc) and g_thuc.mean()
+                       else "")
+            fig.update_layout(height=420, title="Đơn nhập từng ngày (nét liền: thực tế · nét đứt: dự báo mới nhất)"
+                              + dinh_db,
+                              legend=dict(orientation="h", y=-0.25), margin=dict(l=70, b=110))
+            fig.update_xaxes(tickformat="%d/%m")
+            fig.update_yaxes(title_text="Đơn nhập")
+            plot_chart(fig, width="stretch")
+            if thieu_thuc:
+                st.caption("Sheet chưa có số thực tế ngày " + ", ".join(f"{x:%d/%m}" for x in thieu_thuc)
+                           + " (chỉ có dự báo cũ) nên đường thực tế bị ngắt ở các ngày này.")
+
+    # ── Theo dõi từng ngày (mọi ngày, tính từ sheet gốc) ──────────────────
+    with t[T_NGAY]:
+        section(f"Nhân sự cần theo hàng về từng ngày · {ky_ev}")
+        if ngay_df.empty:
+            note("Chưa có số liệu trong khoảng ngày đã chọn.")
+        else:
+            tong = ngay_df[["Hàng về (Volume)", "Đơn gán", "GTC"]].sum()
+            co_cb = ngay_df[ngay_df["Cảnh báo"] != "Ổn"]
+            n_moi = ngay_df["Ngày"].max()
+            moi = ngay_df[ngay_df["Ngày"] == n_moi]
             k1, k2, k3, k4 = st.columns(4)
             for col, (tt, v, sub, acc) in zip((k1, k2, k3, k4), (
-                    ("Đơn nhập TB/ngày (thực)", fmt_int(g_thuc.mean()) if len(g_thuc) else "—",
-                     f"{len(g_thuc)} ngày thực tế", False),
-                    ("Ngày nhập cao nhất (thực)", fmt_int(g_thuc.max()) if len(g_thuc) else "—",
-                     f"{g_thuc.idxmax():%d/%m}" if len(g_thuc) else "", False),
-                    # "Gấp" tính như tab Tính nhân sự: dự báo ngày cao nhất ÷ đơn nhập TB thực tế.
-                    ("Dự báo cao nhất", fmt_int(g_db.max()) if len(g_db) else "—",
-                     (f"{g_db.idxmax():%d/%m} · gấp {g_db.max() / g_thuc.mean():.2f} lần TB thực tế"
-                      if len(g_db) and len(g_thuc) and g_thuc.mean() else ""), True),
-                    ("Dự báo TB/ngày", fmt_int(g_db.mean()) if len(g_db) else "—",
-                     f"{len(g_db)} ngày dự báo", False))):
+                    ("Hàng về (đơn)", fmt_int(tong["Hàng về (Volume)"]),
+                     f"{ngay_df['Ngày'].nunique()} ngày có số liệu", True),
+                    ("Đơn gán (đơn)", fmt_int(tong["Đơn gán"]),
+                     f"{tong['Đơn gán'] / tong['Hàng về (Volume)'] * 100:,.1f}% hàng về" if tong["Hàng về (Volume)"] else "",
+                     False),
+                    ("%GTC", f"{tong['GTC'] / tong['Đơn gán'] * 100:,.2f}%" if tong["Đơn gán"] else "—",
+                     f"{fmt_int(tong['GTC'])} đơn GTC", False),
+                    ("Lượt cảnh báo (ngày × bưu cục)", f"{len(co_cb)}/{len(ngay_df)}",
+                     f"{len(co_cb)} trên {len(ngay_df)} lượt có cảnh báo · ngày {pd.Timestamp(n_moi):%d/%m}: " + (", ".join(
+                         f"{b.replace('(QBI) ', '')} {c}" for b, c in zip(moi["Bưu Cục"], moi["Cảnh báo"]) if c != "Ổn")
+                         or "không có cảnh báo"), False))):
                 with col:
-                    # Ô thực tế: xu hướng 7 ngày thực gần nhất; ô dự báo: 7 ngày dự báo cuối (sát ngày đỉnh).
-                    sp = spark_by_day(g_thuc if "thực" in tt else g_db)
-                    st.markdown(metric_card(tt, v, None, "đơn", sub=sub, accent=acc, spark=sp),
-                                unsafe_allow_html=True)
+                    st.markdown(metric_card(tt, v, None, sub=sub, accent=acc, ky=ky_ev), unsafe_allow_html=True)
             fig = go.Figure()
-            for (bc, g), mau in zip(cap.groupby("Bưu Cục"), (PRIMARY, ACCENT, SUCCESS, DANGER, MUTED)):
-                g = g.sort_values("Ngày")
-                gt, gd = g[g["Loại"] == "Thực"], g[g["Loại"] != "Thực"]
-                fig.add_trace(go.Scatter(x=gt["Ngày"], y=gt["Đơn nhập"], name=f"{bc} (thực)",
-                                         mode="lines+markers+text", legendgroup=bc, line=dict(color=mau),
-                                         text=point_labels(gt["Đơn nhập"], fmt_int), textposition="top center",
-                                         textfont=dict(color=mau, **LABEL_FONT), cliponaxis=False))
-                # Nối điểm thực cuối với dự báo để đường liền mạch, phần dự báo vẽ nét đứt.
-                gd2 = pd.concat([gt.tail(1), gd]) if not gt.empty else gd
-                fig.add_trace(go.Scatter(x=gd2["Ngày"], y=gd2["Đơn nhập"], name=f"{bc} (dự báo)",
-                                         mode="lines+markers+text", legendgroup=bc,
-                                         line=dict(dash="dash", color=mau),
-                                         # điểm nối (ngày thực cuối) đã có nhãn ở đường thực, không ghi lặp
-                                         text=[""] * (len(gd2) - len(gd)) + point_labels(gd["Đơn nhập"], fmt_int),
-                                         textposition="top center", textfont=dict(color=mau, **LABEL_FONT),
-                                         cliponaxis=False))
-            if len(g_db):
-                fig.add_vline(x=g_db.index.min(), line_color=MUTED, line_dash="dot")
-            fig.update_layout(height=400, title="Đơn nhập từng ngày (nét đứt: dự báo)")
-            fig.update_xaxes(tickformat="%d/%m")
-            fig.update_yaxes(title_text="Đơn nhập", range=[0, float(cap["Đơn nhập"].max()) * 1.2])
+            for bc, g in ngay_df.groupby("Bưu Cục"):
+                fig.add_trace(go.Scatter(x=g["Ngày"], y=g["%GTC"], name=bc, mode="lines+markers+text",
+                                         text=key_labels(g["%GTC"], pct_label), textposition="top center",
+                                         textfont=LABEL_FONT, cliponaxis=False))
+            fig.add_trace(go.Scatter(x=[ngay_df["Ngày"].min(), ngay_df["Ngày"].max()], y=[gtc_min, gtc_min],
+                                     mode="lines", name=f"Tối thiểu {kpi_txt(gtc_min)}%", hoverinfo="skip",
+                                     line=KPI_LINE))
+            fig.update_layout(height=400, title="%GTC từng ngày theo bưu cục", margin=dict(l=70, b=90),
+                              legend=dict(orientation="h", y=-0.3))
+            fig.update_yaxes(title_text="%GTC", ticksuffix="%")
             plot_chart(fig, width="stretch")
-            hien = cap.pivot_table(index=["Ngày", "Loại"], columns="Bưu Cục", values="Đơn nhập",
-                                   aggfunc="sum").reset_index().sort_values("Ngày")
-            hien["Ngày"] = hien["Ngày"].dt.strftime("%d/%m/%Y")
-            st.dataframe(hien, hide_index=True, width="stretch",
-                         column_config={c: so for c in hien.columns if c not in ("Ngày", "Loại")})
-
-    # ── 2. Theo dõi từng ngày ──────────────────────────────────────────────
-    with t[2]:
-        section("Theo dõi từng ngày trong đợt")
-        dd = theo_bc(ev.get("daily"))
-        if dd is None or dd.empty:
-            note("Chưa đọc được bảng 'Theo dõi từng ngày' (tab Cao điểm 11.11).")
-        else:
-            dd = dd.copy()
-            dd["Ngày"] = pd.to_datetime(dd["Ngày"] + f"/{ev['nam']}", format="%d/%m/%Y", errors="coerce")
-            co_so = dd[(dd.get("Hàng về (Volume)", 0) > 0) | (dd.get("Đơn gán", 0) > 0)]
-            if co_so.empty:
-                note(f"Đợt theo dõi bắt đầu {p.get('Ngày bắt đầu theo dõi', '')}: chưa có số liệu ngày nào.")
+            fig2 = go.Figure()
+            g2 = ngay_df.groupby("Ngày")[["NV đi giao", "NV cần"]].sum(min_count=1).reset_index()
+            # Các ngày dự báo (sau ngày mới nhất có số liệu): chỉ hiện khi khoảng xem tới ngày mới nhất.
+            g_db = (db_bc.groupby("Ngày")[["NV cần", "NV hiện có", "Hàng về dự kiến"]].sum().reset_index()
+                    if not db_bc.empty and pd.Timestamp(b_ev) >= db["n0"] else pd.DataFrame())
+            fig2.add_trace(go.Bar(x=g2["Ngày"], y=g2["NV đi giao"], name="NV đi giao", marker_color=PRIMARY_SOFT,
+                                  offsetgroup="co", text=[fmt_int(v) for v in g2["NV đi giao"]],
+                                  textposition="outside", cliponaxis=False))
+            fig2.add_trace(go.Bar(x=g2["Ngày"], y=g2["NV cần"], name="NV cần (theo hàng về)", marker_color=PRIMARY,
+                                  offsetgroup="can", text=[fmt_int(v) if pd.notna(v) else "" for v in g2["NV cần"]],
+                                  textposition="outside", cliponaxis=False))
+            dinh = [g2[["NV đi giao", "NV cần"]].to_numpy(dtype=float)]
+            if not g_db.empty:
+                lech = g_db["NV cần"] - g_db["NV hiện có"]
+                # ngày dự báo: cột nhạt = số NV đi giao ngày mới nhất (đang có), cột đậm = NV cần dự báo
+                fig2.add_trace(go.Bar(x=g_db["Ngày"], y=g_db["NV hiện có"], offsetgroup="co",
+                                      name=f"NV đang có (đi giao ngày {db['n0']:%d/%m})", marker_color="#E3E7EE",
+                                      text=[fmt_int(v) for v in g_db["NV hiện có"]], textposition="outside",
+                                      cliponaxis=False, hovertemplate="%{x|%d/%m}<br>NV đang có %{y:,.0f}<extra></extra>"))
+                fig2.add_trace(go.Bar(
+                    x=g_db["Ngày"], y=g_db["NV cần"], offsetgroup="can", name="NV cần dự báo (đỏ: thiếu · xanh: đủ)",
+                    marker=dict(color=[DANGER if x > 0 else SUCCESS for x in lech]),
+                    text=[fmt_int(c) for c in g_db["NV cần"]], textposition="outside", cliponaxis=False,
+                    customdata=np.stack([g_db["Hàng về dự kiến"], g_db["NV hiện có"], lech], axis=-1),
+                    hovertemplate="%{x|%d/%m} dự báo<br>NV cần %{y:,.0f} (đang có %{customdata[1]:,.0f}, "
+                                  "lệch %{customdata[2]:+,.0f})"
+                                  "<br>Hàng về dự kiến %{customdata[0]:,.0f} đơn<extra></extra>"))
+                fig2.add_vline(x=db["n0"] + pd.Timedelta(hours=12), line_color=MUTED, line_dash="dot")
+                fig2.add_annotation(x=db["n0"] + pd.Timedelta(days=1), y=1.02, yref="paper", xanchor="left",
+                                    showarrow=False, text="Dự báo", font=dict(size=11, color=MUTED))
+                dinh.append(g_db[["NV cần"]].to_numpy(dtype=float))
+            fig2.update_layout(height=380, barmode="group", title="Nhân viên đi giao và cần theo hàng về"
+                               + (" · kèm các ngày dự báo" if not g_db.empty else ""),
+                               margin=dict(l=70, b=90), legend=dict(orientation="h", y=-0.3))
+            fig2.update_yaxes(title_text="Nhân viên",
+                              range=[0, float(max(np.nanmax(x) for x in dinh)) * 1.25 or 1])
+            fig2.update_xaxes(tickformat="%d/%m")
+            plot_chart(fig2, width="stretch")
+            # Bưu cục thiếu nhân sự: ngày mới nhất có số liệu (NV đi giao < NV cần) và các ngày dự báo
+            # (NV cần > NV đang có). Biểu đồ trên cộng mọi bưu cục nên không thấy bưu cục nào thiếu.
+            def _ten(b):
+                return str(b).replace("(QBI) ", "")
+            _thuc = moi.assign(_l=moi["NV cần"] - moi["NV đi giao"])
+            _thuc = _thuc[_thuc["_l"] > 0].set_index("Bưu Cục")
+            _d = (db_bc.assign(_l=db_bc["NV cần"] - db_bc["NV hiện có"]) if not g_db.empty else pd.DataFrame())
+            _d = _d[_d["_l"] > 0] if not _d.empty else _d
+            dong_thieu = []
+            for bc_t in sorted(set(_thuc.index) | set(_d["Bưu Cục"] if not _d.empty else []),
+                               key=lambda x: -(float(_thuc["_l"].get(x, 0)) * 100
+                                               + (float(_d.loc[_d["Bưu Cục"] == x, "_l"].max()) if not _d.empty
+                                                  and (_d["Bưu Cục"] == x).any() else 0))):
+                phan = []
+                if bc_t in _thuc.index:
+                    r = _thuc.loc[bc_t]
+                    phan.append(f"ngày {pd.Timestamp(n_moi):%d/%m} thiếu **{fmt_int(r['_l'])}** NV "
+                                f"(cần {fmt_int(r['NV cần'])}, đi giao {fmt_int(r['NV đi giao'])})")
+                g = _d[_d["Bưu Cục"] == bc_t].sort_values("Ngày") if not _d.empty else _d
+                if len(g):
+                    lo, hi = int(g["_l"].min()), int(g["_l"].max())
+                    d_hi = pd.Timestamp(g.loc[g["_l"].idxmax(), "Ngày"])
+                    phan.append(f"dự báo thiếu **{lo if lo == hi else f'{lo}–{hi}'}** NV trong {len(g)} ngày ("
+                                + ", ".join(f"{pd.Timestamp(x):%d/%m}" for x in g["Ngày"]) + ")"
+                                + (f", nhiều nhất ngày {d_hi:%d/%m}" if lo != hi else "")
+                                + f"; đang có {fmt_int(g['NV hiện có'].iloc[0])} NV")
+                dong_thieu.append(f"- **{_ten(bc_t)}**: " + " · ".join(phan))
+            if dong_thieu:
+                st.warning("**Bưu cục thiếu nhân sự** (NV cần theo hàng về so với NV đi giao / đang có)\n\n"
+                           + "\n".join(dong_thieu), icon="⚠️")
             else:
-                tong = co_so.agg({"Hàng về (Volume)": "sum", "Đơn gán": "sum", "GTC": "sum"})
-                thuong = co_so["Tiền thưởng (đ)"].sum() if "Tiền thưởng (đ)" in co_so else 0
-                k1, k2, k3, k4 = st.columns(4)
-                for col, (tt, v, sub, acc) in zip((k1, k2, k3, k4), (
-                        ("Hàng về", f"{tong['Hàng về (Volume)']:,.0f}", f"{co_so['Ngày'].nunique()} ngày có số liệu", True),
-                        ("Đơn gán", f"{tong['Đơn gán']:,.0f}", "", False),
-                        ("%GTC", f"{tong['GTC'] / tong['Đơn gán'] * 100:,.2f}%" if tong["Đơn gán"] else "—",
-                         f"{tong['GTC']:,.0f} đơn GTC", False),
-                        ("Tiền thưởng", fmt_money(thuong),
-                         f"{co_so['NV đạt thưởng'].sum():,.0f} lượt đạt thưởng" if "NV đạt thưởng" in co_so else "",
-                         False))):
-                    with col:
-                        st.markdown(metric_card(tt, v, None, sub=sub, accent=acc), unsafe_allow_html=True)
-                fig = go.Figure()
-                for bc, g in co_so.groupby("Bưu Cục"):
-                    fig.add_trace(go.Scatter(x=g["Ngày"], y=g["%GTC"], name=bc, mode="lines+markers+text",
-                                             text=point_labels(g["%GTC"], pct_label), textposition="top center",
-                                             textfont=LABEL_FONT, cliponaxis=False))
-                fig.add_trace(go.Scatter(x=[co_so["Ngày"].min(), co_so["Ngày"].max()], y=[gtc_min, gtc_min],
-                                         mode="lines", name=f"Tối thiểu {gtc_min:g}%", hoverinfo="skip",
-                                         line=dict(color=DANGER, dash="dot", width=2)))
-                fig.update_layout(height=360, title="%GTC từng ngày theo bưu cục")
-                fig.update_xaxes(tickformat="%d/%m")
-                fig.update_yaxes(title_text="%GTC", range=[0, 105])
-                plot_chart(fig, width="stretch")
-                hien = co_so.copy()
-                hien["Ngày"] = hien["Ngày"].dt.strftime("%d/%m")
-                st.dataframe(hien, hide_index=True, width="stretch", column_config={
-                    k: (pct if k.startswith("%") else so) for k in hien.columns
-                    if k not in ("Ngày", "Bưu Cục", "Cảnh báo")})
+                st.success(f"Không bưu cục nào thiếu nhân viên đi giao ngày {pd.Timestamp(n_moi):%d/%m}"
+                           + (" và các ngày dự báo." if not g_db.empty else "."), icon="✅")
+            with st.expander("Cách tính nhân sự cần", key="exp_ev_ns_can"):
+                st.markdown("Hàng về: Volume sheet GTC tổng · Đơn gán, GTC, NV đi giao: sheet Năng suất nhân viên · "
+                            "NV cần = hàng về ÷ hàng về mỗi NV (định mức), làm tròn lên. Ngày dự báo: hàng về dự kiến = "
+                            "đơn nhập dự báo (tab Capacity nhập BC) + đơn GTB của ngày trước (phải gán giao lại); "
+                            "cột đỏ là thiếu người so với số NV đi giao ngày mới nhất, cột xanh là đủ. Lượt cảnh báo: "
+                            "mỗi ngày × mỗi bưu cục là một lượt; có cảnh báo khi thiếu NV so với NV cần hoặc %GTC dưới "
+                            f"{kpi_txt(gtc_min)}%.")
 
-    # ── 3. Cảnh báo tuyến ───────────────────────────────────────────────────
-    with t[3]:
-        tu = theo_bc(ev.get("tuyen"))
-        section(f"Cảnh báo theo tuyến nhân viên — ngày {ev.get('ngay_xem', '')}")
-        if tu is None or tu.empty:
-            note("Chưa đọc được bảng cảnh báo tuyến (tab Cảnh báo tuyến).")
-        else:
-            cb = tu["Cảnh báo"].fillna("").astype(str)
-            loai = [("GTC thấp", DANGER), ("Quá tải", DANGER), ("Tải tăng mạnh", ACCENT),
-                    ("Tải cao, vẫn giao tốt", ACCENT), ("Còn dư tải", SUCCESS)]
-            cols = st.columns(len(loai))
-            for col, (ten, _) in zip(cols, loai):
-                n = int(cb.str.contains(ten, regex=False).sum())
-                with col:
-                    st.markdown(metric_card(ten, f"{n}", None, sub=f"trên {len(tu)} tuyến"),
-                                unsafe_allow_html=True)
-            c_tai = next((c for c in tu.columns if c.startswith("Tải so với")), None)
-            if c_tai:
-                g = tu.sort_values(c_tai)
-                mau = [DANGER if ("Quá tải" in x or "GTC thấp" in x) else ACCENT if "Tải" in x
-                       else SUCCESS if "dư tải" in x else PRIMARY for x in g["Cảnh báo"].astype(str)]
-                fig = go.Figure(go.Bar(
-                    x=g[c_tai], y=g["Nhân viên (tuyến)"].map(staff_label), orientation="h", marker_color=mau,
-                    text=[f"{v:.0f}% · {x}" for v, x in zip(g[c_tai], g["Cảnh báo"].astype(str))],
-                    textposition="outside", cliponaxis=False,
-                    hovertemplate="%{y}<br>Tải %{x:.0f}% so với ngày thường<extra></extra>"))
-                fig.add_vline(x=100, line_color=MUTED, line_dash="dot")
-                fig.update_layout(height=max(360, 26 * len(g) + 120), showlegend=False,
-                                  title="Tải đơn gán so với ngày thường", margin=dict(l=10, r=200, t=60, b=40))
-                fig.update_xaxes(title_text="% so với ngày thường")
-                fig.update_yaxes(automargin=True, tickfont=dict(size=11))
-                plot_chart(fig, ky=f"Ngày {ev.get('ngay_xem', '')}", width="stretch")
-            hien = tu.copy()
-            hien["Nhân viên (tuyến)"] = hien["Nhân viên (tuyến)"].map(staff_label)
-            st.dataframe(hien, hide_index=True, width="stretch", column_config={
-                k: (pct if k.startswith("%") or k.startswith("Tải") else so) for k in hien.columns
-                if k not in ("Bưu Cục", "Nhân viên (tuyến)", "Cảnh báo", "Hướng xử lý")})
+    # ── Nhận định AI ──────────────────────────────────────────────────────
+    with t[T_AI]:
+        def bang(df, cols, n=60):
+            if df is None or df.empty:
+                return "(chưa có số liệu)"
+            x = df[[c for c in cols if c in df.columns]].head(n).copy()
+            for c in x.columns:
+                if pd.api.types.is_datetime64_any_dtype(x[c]):
+                    x[c] = x[c].dt.strftime("%d/%m")
+                elif x[c].dtype.kind == "f":
+                    x[c] = x[c].round(1)
+            return x.to_csv(index=False)
+        dinh = theo_bc(ev.get("peak"))
+        ai_advisor(
+            "ev", "Capacity & Dự báo nhân sự",
+            f"""Đợt: {ev.get('tieu_de', 'Theo dõi cao điểm')}. Bưu cục: {bc_ev}. Khoảng ngày theo dõi: {ky_ev}.
+Ngưỡng %GTC tối thiểu: {kpi_txt(gtc_min)}%.
 
-    # ── 4. %GTC theo nhân viên ──────────────────────────────────────────────
-    with t[4]:
-        nv = theo_bc(ev.get("nv_gtc"))
-        tieu_de = ev.get("nv_gtc_tieu_de") or "%GTC theo nhân viên, thấp nhất lên đầu"
-        section(tieu_de[0].upper() + tieu_de[1:])
-        if nv is None or nv.empty:
-            note("Chưa đọc được bảng %GTC theo nhân viên (tab Cao điểm 11.11).")
-        else:
-            g = nv.sort_values("%GTC", ascending=False)
-            fig = go.Figure(go.Bar(
-                x=g["%GTC"], y=g["Nhân viên"].map(staff_label), orientation="h",
-                marker_color=[DANGER if v < gtc_min else ACCENT if v < 80 else SUCCESS for v in g["%GTC"]],
-                text=[f"{v:.1f}%" for v in g["%GTC"]], textposition="outside", cliponaxis=False,
-                customdata=g[["Đơn gán", "GTC"]].values,
-                hovertemplate="%{y}<br>%GTC %{x:.1f}%<br>Gán %{customdata[0]:,.0f} · GTC %{customdata[1]:,.0f}"
-                              "<extra></extra>"))
-            fig.add_vline(x=gtc_min, line_color=DANGER, line_dash="dot")
-            fig.update_layout(height=max(360, 24 * len(g) + 120), showlegend=False,
-                              title=f"%GTC từng nhân viên (đỏ: dưới {gtc_min:g}%)",
-                              margin=dict(l=10, r=70, t=60, b=40))
-            fig.update_xaxes(range=[0, 105], title_text="%GTC")
-            fig.update_yaxes(automargin=True, tickfont=dict(size=11))
-            cA, cB = st.columns([1.3, 1])
-            with cA:
-                plot_chart(fig, ky=tieu_de, width="stretch")
-            with cB:
-                hien = nv.copy()
-                hien["Nhân viên"] = hien["Nhân viên"].map(staff_label)
-                st.dataframe(hien, hide_index=True, width="stretch",
-                             column_config={"Đơn gán": so, "GTC": so, "%GTC": pct})
+THEO DÕI TỪNG NGÀY (mỗi bưu cục mỗi ngày; NV cần = hàng về ÷ hàng về mỗi NV):
+{bang(ngay_df.sort_values(["Ngày", "Bưu Cục"]), ["Ngày", "Bưu Cục", "Hàng về (Volume)", "Chưa gán", "Đơn gán", "GTC",
+                                                  "%GTC", "NV đi giao", "NV cần", "Cảnh báo"], 120)}
 
-    # ── 5. Năng suất tuần cao điểm ──────────────────────────────────────────
-    with t[5]:
-        section("Năng suất từng ngày trong tuần cao điểm sau 10.10")
-        ns = theo_bc(ev.get("ns_ngay"))
-        if ns is None or ns.empty:
-            note("Chưa đọc được bảng năng suất tuần cao điểm (tab Tính nhân sự).")
-        else:
-            ns = ns.copy()
-            ns["Ngày"] = pd.to_datetime(ns["Ngày"] + f"/{ev['nam']}", format="%d/%m/%Y", errors="coerce")
-            cA, cB = st.columns(2)
-            for col, (c, ten) in zip((cA, cB), (("GTC/NV", "GTC mỗi nhân viên"),
-                                                ("Đơn gán/NV", "Đơn gán mỗi nhân viên"))):
-                if c not in ns.columns:
-                    continue
-                fig = go.Figure()
-                for bc, g in ns.groupby("Bưu Cục"):
-                    fig.add_trace(go.Scatter(x=g["Ngày"], y=g[c], name=bc, mode="lines+markers+text",
-                                             text=point_labels(g[c], fmt_int),
-                                             textposition="top center", textfont=LABEL_FONT, cliponaxis=False))
-                fig.update_layout(height=340, title=ten)
-                fig.update_yaxes(range=[0, float(ns[c].max()) * 1.2])
-                fig.update_xaxes(tickformat="%d/%m")
-                with col:
-                    plot_chart(fig, width="stretch")
-            hien = ns.copy()
-            hien["Ngày"] = hien["Ngày"].dt.strftime("%d/%m")
-            st.dataframe(hien, hide_index=True, width="stretch", column_config={
-                k: (pct if k.startswith("%") else so) for k in hien.columns if k not in ("Ngày", "Bưu Cục")})
+DỰ BÁO CÁC NGÀY TỚI (hàng về dự kiến = đơn nhập dự báo + GTB ngày trước; NV cần = hàng về ÷ định mức;
+NV hiện có = số NV đi giao ngày mới nhất {f"{db['n0']:%d/%m}" if pd.notna(db["n0"]) else ""}):
+{bang(db_bc, ["Ngày", "Bưu Cục", "Đơn nhập", "GTB chuyển sang", "Hàng về dự kiến", "NV cần", "NV hiện có"], 40)}
+
+NHÂN VIÊN NGÀY MAI (đơn gán dự kiến = GTB hôm nay của người đó + phần đơn nhập mới; so với ngưỡng tải riêng),
+tải cao nhất lên đầu:
+{bang(db_nv.sort_values("Tải so với ngưỡng", ascending=False) if not db_nv.empty else db_nv,
+      ["Bưu Cục", "Nhân viên", "GTB chuyển sang", "Đơn mới dự kiến", "Dự kiến gán", "Ngưỡng", "Tải so với ngưỡng",
+       "%GTC 7 ngày", "Cảnh báo"], 40)}
+
+ĐỊNH MỨC NHÂN SỰ 7 NGÀY GẦN NHẤT (NV giao, hàng về, NV cần ngày cao nhất, thừa/thiếu):
+{bang(dinh, list(dinh.columns) if dinh is not None and not dinh.empty else [])}""",
+            "Tập trung: ngày và bưu cục thiếu nhân viên theo dự báo, nhân viên dự kiến quá tải ngày mai và nên "
+            "chuyển bớt đơn sang ai còn dư tải cùng bưu cục, bưu cục %GTC thấp. Không nói về tiền thưởng.")
 
 
 if PAGE == "van_hanh_event":
@@ -6960,12 +8996,8 @@ if PAGE == "ai":
                 ("KHACH HANG MOI", DF_KHM, True),
                 ("PHEU KHACH HANG", DF_PHEU, True),
                 ("MOC KPI THEO THANG", DF_KPI, False),
-            ] + [(f"EVENT 11.11 - {ten}", event_data().get(k), False) for k, ten in (
-                ("ns_can", "NHAN SU CAN NGAY DINH"), ("peak", "DU BAO SAN LUONG DINH"),
-                ("daily", "THEO DOI TUNG NGAY"), ("tuyen", "CANH BAO TUYEN"),
-                ("nv_gtc", "%GTC NHAN VIEN"), ("ns_ngay", "NANG SUAT TUAN CAO DIEM"),
-                ("ns_kb1010", "NHAN SU CAN - KICH BAN DON NHAP x HE SO 10.10"),
-                ("ns_cap", "NHAN SU CAN - THEO CAPACITY DU BAO"),
+            ] + [(f"VAN HANH HANG NGAY - {ten}", event_data().get(k), False) for k, ten in (
+                ("peak", "DINH MUC NHAN SU 7 NGAY GAN NHAT"), ("tuyen", "CANH BAO TUYEN (ngay xem tren sheet)"),
                 ("capacity", "DON NHAP BUU CUC THEO NGAY (Thuc / Du bao)"))]
             for label, df, by_date in raw_specs:
                 if df is None or df.empty:
@@ -6982,10 +9014,10 @@ if PAGE == "ai":
                 o = s[(["Ngày"] if co_ngay else []) + keep].copy()
                 if co_ngay:
                     o["Ngày"] = o["Ngày"].dt.strftime("%d/%m/%Y")
-                parts.append(f"\n--- {label} ({len(o):,} dòng, {len(keep)} cột) ---\n"
+                parts.append(f"\n--- {label} ({fmt_int(len(o))} dòng, {len(keep)} cột) ---\n"
                              f"{o.head(AI_MAX_ROWS).to_csv(index=False)}")
                 if len(o) > AI_MAX_ROWS:
-                    parts.append(f"(Đã cắt bớt, chỉ gửi {AI_MAX_ROWS:,}/{len(o):,} dòng.)\n")
+                    parts.append(f"(Đã cắt bớt, chỉ gửi {fmt_int(AI_MAX_ROWS)}/{fmt_int(len(o))} dòng.)\n")
 
             loi = st.session_state.get("load_errors", {})
             if loi:
@@ -7045,3 +9077,48 @@ st.markdown(
     f"text-align:center;color:{MUTED};font-size: calc(15.25px * var(--fs));font-weight:600;'>"
     f"TRUNG TÂM VẬN HÀNH - KINH DOANH — GHN &nbsp;·&nbsp; Designed by AM Phan Van Chanh</div>",
     unsafe_allow_html=True)
+# ── Cảnh báo thêm ở Tổng quan: nhân viên quá tải ngày mai ───────────────────────────────
+def canh_bao_them(bc_xem: str) -> list[dict]:
+    """Cảnh báo bổ sung cho khối "Cảnh báo — chỉ số chưa đạt KPI" (Tổng quan), theo từng bưu cục:
+    NV dự kiến quá tải ngày mai (tab Capacity - Nhân sự Cần), kèm người còn dư tải cùng bưu cục.
+    Mỗi mục: nặng (True = cần xử lý), nhãn, HTML, trang, tab, bưu cục."""
+    out = []
+    bcs = [x for x in ALL_BC if x != "Tất cả"] if bc_xem == "Tất cả" else [bc_xem]
+    # Nhân viên dự kiến quá tải ngày mai
+    ev = event_data()
+    gtc_min = parse_num(ev.get("params", {}).get("%GTC tối thiểu", "70%")) or 70.0
+    db = ev_du_bao(ev, gtc_min)
+    nv = db["nv"]
+    if not nv.empty:
+        d_mai = db["bc"]["Ngày"].min() if not db["bc"].empty else REF_DATE + pd.Timedelta(days=1)
+        for b in bcs:
+            x = nv[nv["Bưu Cục"].map(norm) == norm(b)]
+            q = x[x["Cảnh báo"].str.startswith("Quá tải")].sort_values("Tải so với ngưỡng", ascending=False)
+            if q.empty:
+                continue
+            nhan = x[x["Cảnh báo"] == "Còn dư tải"].sort_values("Tải so với ngưỡng")
+            vuot = int((q["Dự kiến gán"] - q["Ngưỡng"]).sum())
+            ds = ", ".join(f"{esc(str(r['Nhân viên']).split(' · ')[-1])} {fmt_int(r['Dự kiến gán'])}/"
+                           f"{fmt_int(r['Ngưỡng'])} đơn" for _, r in q.iterrows())
+            goi_y = (" · Chuyển bớt sang người còn dư tải: " + ", ".join(
+                f"{esc(str(r['Nhân viên']).split(' · ')[-1])} (nhận thêm ~{fmt_int(max(r['Ngưỡng'] - r['Dự kiến gán'], 0))} đơn)"
+                for _, r in nhan.head(3).iterrows()) if not nhan.empty else " · Bưu cục không còn người dư tải.")
+            out.append({"nang": len(q) >= 2, "nhan": "QUÁ TẢI MAI", "page": "van_hanh_event",
+                        "tab": "Capacity - Nhân sự Cần", "bc": b,
+                        "html": f"<b>{esc(str(b).replace('(QBI) ', ''))}</b> · <b>{len(q)} nhân viên</b> dự kiến quá tải "
+                                f"ngày {pd.Timestamp(d_mai):%d/%m}, vượt ngưỡng {fmt_int(vuot)} đơn: {ds}.{goi_y}"})
+    return out
+
+
+if PAGE == "tong_quan":
+    with _canh_bao_them:
+        try:
+            for i, v in enumerate(canh_bao_them(bc_ov)):
+                link_box(f"<div class='ghn-alert {'danger' if v['nang'] else ''}'>"
+                         f"<span class='a-tag {'tag-danger' if v['nang'] else 'tag-warn'}'>{v['nhan']}</span>"
+                         f"{v['html']}</div>", f"ovw_them_{i}", v["page"], v["tab"],
+                         v["bc"] if v["bc"] in ALL_BC else bc_ov)
+        except Exception as exc:  # noqa: BLE001  (cảnh báo thêm lỗi thì không làm hỏng cả trang)
+            note(f"Chưa tính được cảnh báo quá tải ngày mai: {type(exc).__name__}: {exc}")
+
+_man_cho.empty()      # trang đã vẽ xong: bỏ màn chờ logo
