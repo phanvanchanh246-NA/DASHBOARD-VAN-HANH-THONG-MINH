@@ -1,0 +1,40 @@
+# BOT gửi ảnh %GTC từng bưu cục lên nhóm Telegram khi sheet GTC tổng có số liệu ngày mới.
+# Chạy 30 phút một lần từ 6h đến 22h giờ Việt Nam; mỗi ngày số liệu chỉ gửi một lần.
+# Cần 2 secret của repo: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID (Settings → Secrets and variables → Actions).
+name: BOT GTC Telegram
+
+on:
+  schedule:
+    - cron: "*/30 23,0-15 * * *"     # giờ UTC = 6h–22h giờ Việt Nam
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Gửi lại ngày mới nhất dù đã gửi"
+        type: boolean
+        default: false
+
+concurrency:
+  group: bot-gtc
+  cancel-in-progress: false
+
+jobs:
+  gui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install "pandas>=2.2.0" "requests>=2.31.0" "pillow>=10.0.0"
+      # Nhớ ngày đã gửi giữa các lần chạy (mỗi lần lưu một bản mới, lần sau lấy bản gần nhất).
+      - uses: actions/cache@v4
+        with:
+          path: .bot_state
+          key: bot-gtc-state-${{ github.run_id }}
+          restore-keys: bot-gtc-state-
+      - name: Gửi ảnh nếu có ngày mới
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python bot_gtc.py ${{ inputs.force && '--force' || '' }}
