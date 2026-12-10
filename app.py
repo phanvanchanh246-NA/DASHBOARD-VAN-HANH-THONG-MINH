@@ -1581,7 +1581,8 @@ def kpi_ten() -> str:
 def metric_card(title: str, value: str, delta: float | None = None, unit: str = "%",
                 higher_is_better: bool = True, has_prev: bool = True,
                 accent: bool = False, sub: str = "", ky: str = "", spark=None,
-                target: float | None = None, actual: float | None = None, spark_fmt: str = "%d/%m") -> str:
+                target: float | None = None, actual: float | None = None, spark_fmt: str = "%d/%m",
+                extra_html: str = "") -> str:
     """Ô số liệu: nền trắng, đổ bóng, bo góc 8px, viền trái màu.
     `ky`: mốc thời gian của con số (vd. 'Ngày 05/11/2026', '01/11 – 05/11/2026'), hiện thành nhãn nhỏ dưới tên.
     `spark`: chuỗi (ngày, giá trị) của SPARK_DAYS ngày có số liệu gần nhất -> đường xu hướng nhỏ cuối ô.
@@ -1625,7 +1626,7 @@ def metric_card(title: str, value: str, delta: float | None = None, unit: str = 
     kyhtml = f"<div class='m-ky'>{esc(ky)}</div>" if ky else ""
     return (f"<div class='metric-card {cls}'><div class='m-title'>{esc(title)}</div>{kyhtml}"
             f"<div class='m-value {vcls}{' dai' if len(re.sub(r'<[^>]+>', '', str(value))) >= 12 else ''}'>"
-            f"{value}</div>{kpihtml}{dhtml}"
+            f"{value}</div>{kpihtml}{dhtml}{extra_html}"
             f"{sparkline_svg(spark, higher_is_better, unit, spark_fmt)}</div>")
 
 
@@ -3748,12 +3749,27 @@ def luong_tab(LN: pd.DataFrame, a, b, all_bc: bool, LN_ck: pd.DataFrame | None =
         o_nv,
         ("Đơn GTC tính lương (đơn)", "gtc", fmt_int(d['_giao'].sum()), "", spark_by_day(theo_ngay["g"]), "đơn"),
         ("Đơn LTC tính lương (đơn)", "ltc", fmt_int(d['_lay'].sum()), "", spark_by_day(theo_ngay["l"]), "đơn"))
+    # Ô Đơn GTC: thêm dòng đơn GTC trung bình / ngày (chia số ngày có dữ liệu) so với cùng kỳ tháng trước.
+    n_ngay = d["Ngày"].nunique()
+    n_ngay_ck = ck["Ngày"].nunique() if co_ck and "Ngày" in ck.columns else 0
+    tb_gtc = gia_tri["gtc"][0] / n_ngay if n_ngay else 0.0
+    tb_gtc_ck = gia_tri["gtc"][1] / n_ngay_ck if n_ngay_ck else 0.0
+    if tb_gtc_ck:
+        _ch = tb_gtc - tb_gtc_ck
+        _mau = MUTED if abs(_ch) < 0.5 else (SUCCESS if _ch > 0 else DANGER)
+        _ss = (f"<br><span style='color:{_mau}'>{'▲' if _ch > 0 else '▼' if _ch < 0 else ''} {fmt_int(abs(_ch))} "
+               f"({_ch / tb_gtc_ck * 100:+.1f}%)</span> so với cùng kỳ {ky_ck} ({fmt_int(tb_gtc_ck)}/ngày)")
+    else:
+        _ss = f"<br><span style='color:{MUTED}'>chưa có số cùng kỳ {ky_ck}</span>"
+    them_gtc = (f"<div class='m-ss'>Trung bình/ngày: <span style='font-size:1.25em;font-weight:800;color:{PRIMARY}'>"
+                f"{fmt_int(tb_gtc)}</span> đơn ({n_ngay} ngày){_ss}</div>")
     for hang in (o_tien, o_so):
         for col, (t, k, v, them, sp, u) in zip(st.columns(3), hang):
             delta, sub = so_sanh(k, them)
             with col:
                 st.markdown(metric_card(t, v, delta, u, True, delta is not None, sub=sub,
-                                        accent=t.startswith("Tổng lương"), ky=fmt_ky(a, b), spark=sp),
+                                        accent=t.startswith("Tổng lương"), ky=fmt_ky(a, b), spark=sp,
+                                        extra_html=them_gtc if k == "gtc" else ""),
                             unsafe_allow_html=True)
 
     # Đơn GTC = "Đơn giao tính lương", Đơn LTC = "Đơn lấy tính lương" của chính sheet Lương
