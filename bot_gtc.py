@@ -1,10 +1,12 @@
 """BOT gửi ảnh báo cáo lên nhóm Telegram khi sheet có số liệu ngày mới (mỗi báo cáo mỗi ngày gửi một lần).
 
-Ba báo cáo, mỗi báo cáo theo dõi sheet riêng (các sheet cập nhật vào giờ khác nhau):
-    gtc  — %GTC các bưu cục (sheet GTC tổng + KPI)
-    tra  — tỷ lệ trả hàng các bưu cục (sheet Tỷ lệ trả hàng + KPI)
-    ca   — năng suất bưu cục theo ca + danh sách nhân viên %GTC thấp nhất (sheet Năng suất nhân viên theo ca),
+Ba báo cáo, gửi theo THỨ TỰ này; mỗi báo cáo theo dõi sheet riêng (các sheet cập nhật vào giờ khác nhau):
+    gtc  — %GTC các bưu cục so với KPI (sheet GTC tổng + KPI)
+    ca   — năng suất bưu cục theo ca, rồi danh sách nhân viên %GTC thấp nhất (sheet Năng suất nhân viên theo ca),
            gửi 2 ảnh cùng lúc
+    tra  — tỷ lệ trả hàng các bưu cục (sheet Tỷ lệ trả hàng + KPI)
+Giữ thứ tự: báo cáo sau có ngày D thì chờ đến khi các báo cáo đứng trước đã gửi ngày D (hoặc mới hơn); quá
+CHO_DEN_GIO giờ Việt Nam mà báo cáo trước vẫn chưa có số liệu thì không chờ nữa.
 
 Chạy (GitHub Actions gọi 30 phút một lần, xem .github/workflows/bot-gtc.yml):
     python bot_gtc.py                  # báo cáo nào có ngày mới (đủ số liệu) thì gửi
@@ -428,7 +430,8 @@ def chu_thich(dau: str, b: pd.DataFrame, cao_tot: bool) -> str:
     return "\n".join(dong)
 
 
-BAO_CAO = {"gtc": bc_gtc, "tra": bc_tra, "ca": bc_ca}
+BAO_CAO = {"gtc": bc_gtc, "ca": bc_ca, "tra": bc_tra}    # thứ tự gửi
+CHO_DEN_GIO = 20          # sau 20h giờ VN, báo cáo sau không chờ báo cáo trước chưa có số liệu nữa
 
 
 # ── Gửi Telegram ────────────────────────────────────────────────────────
@@ -459,7 +462,13 @@ def main() -> None:
     a = ap.parse_args()
     thu_muc = os.environ.get("BOT_STATE_DIR", ".bot_state")
     loi = 0
-    for ten in [x.strip() for x in a.only.split(",") if x.strip()] or list(BAO_CAO):
+    gio_vn = (pd.Timestamp.now("UTC") + pd.Timedelta(hours=7)).hour
+
+    def da_gui_ngay(ten):
+        f = os.path.join(thu_muc, f"{ten}_last.txt")
+        return open(f).read().strip() if os.path.exists(f) else ""
+    chon = [x.strip() for x in a.only.split(",") if x.strip()]
+    for ten in [t for t in BAO_CAO if not chon or t in chon]:
         state = os.path.join(thu_muc, f"{ten}_last.txt")
         try:
             kq, ly_do = BAO_CAO[ten]()
@@ -474,6 +483,11 @@ def main() -> None:
         da_gui = open(state).read().strip() if os.path.exists(state) else ""
         if da_gui == f"{d0:%Y-%m-%d}" and not (a.force or a.dry_run):
             print(f"[{ten}] ngày {d0:%d/%m} đã gửi rồi.")
+            continue
+        # Giữ thứ tự: báo cáo đứng trước chưa gửi ngày D thì chờ (trừ khi đã quá CHO_DEN_GIO).
+        truoc = [t for t in list(BAO_CAO)[:list(BAO_CAO).index(ten)] if da_gui_ngay(t) < f"{d0:%Y-%m-%d}"]
+        if truoc and gio_vn < CHO_DEN_GIO and not (a.force or a.dry_run or chon):
+            print(f"[{ten}] ngày {d0:%d/%m} chờ gửi sau: {', '.join(truoc)}.")
             continue
         if a.dry_run:
             for i, (png, cap) in enumerate(anh):
