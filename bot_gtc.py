@@ -2,8 +2,8 @@
 
 Ba báo cáo, gửi theo THỨ TỰ này; mỗi báo cáo theo dõi sheet riêng (các sheet cập nhật vào giờ khác nhau):
     gtc  — %GTC các bưu cục so với KPI (sheet GTC tổng + KPI)
-    ca   — năng suất bưu cục theo ca, rồi danh sách nhân viên %GTC thấp nhất (sheet Năng suất nhân viên theo ca),
-           gửi 2 ảnh cùng lúc
+    ca   — %GTC bưu cục theo ca / loại hàng (sheet sản lượng theo ca, gid 2040493559)
+    nv   — nhân viên %GTC thấp nhất trong ngày (sheet Năng suất nhân viên theo ca)
     tra  — tỷ lệ trả hàng các bưu cục (sheet Tỷ lệ trả hàng + KPI)
 Giữ thứ tự: báo cáo sau có ngày D thì chờ đến khi các báo cáo đứng trước đã gửi ngày D (hoặc mới hơn); quá
 CHO_DEN_GIO giờ Việt Nam mà báo cáo trước vẫn chưa có số liệu thì không chờ nữa.
@@ -32,7 +32,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 _SHEET = "https://docs.google.com/spreadsheets/d/1lJt4ZXVjIPoUYZF73nsPmVfziJSBXBISUWU1ldSxWH4/export?format=csv&gid="
 SHEET_GTC, SHEET_KPI = _SHEET + "1806026577", _SHEET + "1344197558"
-SHEET_TRA, SHEET_CA = _SHEET + "452321599", _SHEET + "1428607068"
+SHEET_TRA, SHEET_CA = _SHEET + "452321599", _SHEET + "1428607068"      # SHEET_CA: năng suất NHÂN VIÊN theo ca
+SHEET_SL_CA = _SHEET + "2040493559"       # sản lượng bưu cục theo loại hàng / ca (Hàng mới Ca 1, Ca 2, Hàng tồn)
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 MUC_TIEU_NV = 80.0        # mức Đạt %GTC của nhân viên (như bảng xếp hạng dashboard)
 NV_THAP_TOP = 10          # số nhân viên %GTC thấp nhất đưa vào ảnh
@@ -134,6 +135,20 @@ def doc_ca() -> pd.DataFrame:
                       "t": d[cot["tong don"]].map(so), "g": d[cot["tong don gtc"]].map(so)})
     c = c.dropna(subset=["Ngày"]).fillna({"t": 0, "g": 0})
     return c[c["t"] > 0]
+
+
+def doc_sl_ca() -> pd.DataFrame:
+    """Sheet sản lượng theo ca: Ngày, Bưu cục, Loại Hàng (Ca), Volume, % Gán, % GTC (có dòng Grand Total)."""
+    d = doc_csv(SHEET_SL_CA)
+    cot = d.attrs["cot"]
+    c_loai = next(c for k, c in cot.items() if "loai" in k or k == "ca")
+    g = pd.DataFrame({"Ngày": ngay(d[cot["ngay"]]), "Bưu cục": d[cot["buu cuc"]].astype(str).str.strip(),
+                      "Loại": d[c_loai].astype(str).str.strip(), "Volume": d[cot["volume"]].map(so),
+                      "Gán": d[cot["gan"]].map(so), "v": d[cot["gtc"]].map(so)}).dropna(subset=["Ngày", "v"])
+    g = _khoa(g)
+    g["kb"] = g["k"]                                   # khóa bưu cục
+    g["k"] = g["k"] + "|" + g["Loại"].map(norm)        # khóa bưu cục × loại hàng: kiểm tra ngày mới đủ từng ô
+    return g
 
 
 def ngay_moi(g: pd.DataFrame) -> tuple[pd.Timestamp | None, str]:
@@ -342,6 +357,54 @@ def bc_tra(d0=None):
 
 
 def bc_ca(d0=None):
+    """Năng suất bưu cục theo ca / loại hàng (Hàng mới Ca 1, Hàng mới Ca 2, Hàng tồn): hàng về, % gán, %GTC
+    so với KPI %GTC tháng của từng bưu cục."""
+    g = doc_sl_ca()
+    if d0 is None:
+        d0, ly_do = ngay_moi(g)
+        if d0 is None:
+            return None, ly_do
+    x = g[g["Ngày"] == d0]
+    kpi = doc_kpi("gtc")
+    loai_ds = sorted(x["Loại"].unique(), key=lambda v: (norm(v).startswith("hang ton"), norm(v)))
+    W = 380 + 340 * len(loai_ds)
+    groups, cols = [], [("BƯU CỤC", 60, "l")]
+    for i, ten in enumerate(loai_ds):
+        x0 = 330 + i * 340
+        groups.append((ten.upper(), x0, x0 + 320))
+        cols += [("HÀNG VỀ", x0 + 100, "r"), ("% GÁN", x0 + 210, "r"), ("%GTC", x0 + 315, "r")]
+    bcs = [b for b in dict.fromkeys(x["kb"]) if b != "tong"] + (["tong"] if (x["kb"] == "tong").any() else [])
+    # bưu cục %GTC cả ngày (theo trọng số hàng về) cao xuống thấp, Tổng cuối
+    def ca_ngay(kb):
+        y = x[x["kb"] == kb]
+        return float((y["v"] * y["Volume"]).sum() / y["Volume"].sum()) if y["Volume"].sum() else float("nan")
+    bcs = sorted([b for b in bcs if b != "tong"], key=lambda b: -ca_ngay(b)) + [b for b in bcs if b == "tong"]
+    rows, cap = [], [f"🕐 %GTC theo ca ngày {d0:%d/%m/%Y}"]
+    for kb in bcs:
+        y = x[x["kb"] == kb]
+        k = kpi.get((d0.month, kb), float("nan"))
+        ten = ten_bc(y["Bưu cục"].iloc[0])
+        cells, phan = [(ten, TEXT, True)], []
+        for loai in loai_ds:
+            z = y[y["Loại"] == loai]
+            if z.empty:
+                cells += [None, None, ("–", MUTED, False)]
+                continue
+            r = z.iloc[0]
+            cells += [(nghin(r["Volume"]), TEXT, False), (pct(r["Gán"], 1), TEXT, False),
+                      (pct(r["v"], 1), mau_kpi(r["v"], k, True), True)]
+            phan.append(f"{loai.replace('Hàng Mới ', '')} {pct(r['v'], 1)}")
+        rows.append({"tong": kb == "tong", "cells": cells})
+        cap.append(f"{'➡️ ' if kb == 'tong' else '• '}{ten}: " + " · ".join(phan)
+                   + ("" if pd.isna(k) else f" (KPI {kpi_txt(k)})"))
+    png = ve_bang("%GTC BƯU CỤC THEO CA", f"Ngày {d0:%d/%m/%Y}  ·  KPI tháng {d0:%m/%Y}", cols, rows,
+                  "%GTC xanh: đạt KPI %GTC tháng của bưu cục · đỏ: chưa đạt  ·  Hàng tồn: hàng tồn từ ngày trước",
+                  groups, W=W)
+    return (d0, [(png, "\n".join(cap))]), ""
+
+
+def bc_nv(d0=None):
+    """Danh sách nhân viên %GTC thấp nhất trong ngày (sheet Năng suất nhân viên theo ca)."""
     c = doc_ca()
     if c.empty:
         return None, "sheet chưa có số liệu"
@@ -359,37 +422,6 @@ def bc_ca(d0=None):
             return None, f"ngày {d0:%d/%m} mới có {nghin(tong[d0])} đơn gán (thường ~{nghin(truoc.median())})"
     x = c[c["Ngày"] == d0]
     ca_ds = sorted(x["Ca"].unique())
-    # ── Ảnh 1: năng suất bưu cục theo ca ──
-    W = 400 + 330 * (len(ca_ds) + 1)
-    groups, cols = [], [("BƯU CỤC", 60, "l")]
-    for i, ten in enumerate(ca_ds + ["TỔNG"]):
-        x0 = 330 + i * 330
-        groups.append((ten, x0, x0 + 310))
-        cols += [("GÁN", x0 + 95, "r"), ("GTC", x0 + 195, "r"), ("%GTC", x0 + 305, "r")]
-
-    def nhom(df):
-        out = []
-        for ca in ca_ds + [None]:
-            y = df if ca is None else df[df["Ca"] == ca]
-            t, g = y["t"].sum(), y["g"].sum()
-            r = g / t * 100 if t else float("nan")
-            out += ([(nghin(t), TEXT, False), (nghin(g), TEXT, False),
-                     (pct(r, 1), (OK if r >= MUC_TIEU_NV else BAD) if t else MUTED, True)] if t else
-                    [None, None, ("–", MUTED, False)])
-        return out
-    bcs = sorted(x["Bưu cục"].unique(), key=lambda b: -(x.loc[x["Bưu cục"] == b, "g"].sum()
-                                                        / max(x.loc[x["Bưu cục"] == b, "t"].sum(), 1)))
-    rows = [{"cells": [(ten_bc(b), TEXT, True)] + nhom(x[x["Bưu cục"] == b])} for b in bcs]
-    rows.append({"tong": True, "cells": [("TỔNG", TEXT, True)] + nhom(x)})
-    png1 = ve_bang("NĂNG SUẤT BƯU CỤC THEO CA", f"Ngày {d0:%d/%m/%Y}  ·  sheet Năng suất nhân viên theo ca", cols,
-                   rows, f"%GTC = GTC ÷ đơn gán  ·  xanh: ≥ {MUC_TIEU_NV:.0f}% · đỏ: dưới {MUC_TIEU_NV:.0f}%",
-                   groups, W=W)
-    tt = x.groupby("Bưu cục")[["t", "g"]].sum()
-    cap1 = "\n".join([f"🕐 Năng suất theo ca ngày {d0:%d/%m/%Y}"]
-                     + [f"• {ten_bc(b)}: " + " · ".join(
-                         f"{ca} {pct(y['g'].sum() / y['t'].sum() * 100, 1)}"
-                         for ca in ca_ds if (y := x[(x['Bưu cục'] == b) & (x['Ca'] == ca)])['t'].sum())
-                        + f" · cả ngày {pct(tt.loc[b, 'g'] / tt.loc[b, 't'] * 100, 1)}" for b in bcs])
     # ── Ảnh 2: nhân viên %GTC thấp nhất ──
     nv = x.groupby(["NV", "Bưu cục"]).agg(t=("t", "sum"), g=("g", "sum")).reset_index()
     for ca in ca_ds:
@@ -417,7 +449,7 @@ def bc_ca(d0=None):
     cap2 = "\n".join([f"⚠️ {len(nv)} nhân viên %GTC thấp nhất ngày {d0:%d/%m/%Y}"]
                      + [f"{i}. {re.sub(r'^[0-9]+_', '', r['NV'])} ({ten_bc(r['Bưu cục'])}): {pct(r['r'], 1)}"
                         for i, (_, r) in enumerate(nv.iterrows(), start=1)])
-    return (d0, [(png1, cap1), (png2, cap2)]), ""
+    return (d0, [(png2, cap2)]), ""
 
 
 def chu_thich(dau: str, b: pd.DataFrame, cao_tot: bool) -> str:
@@ -430,7 +462,7 @@ def chu_thich(dau: str, b: pd.DataFrame, cao_tot: bool) -> str:
     return "\n".join(dong)
 
 
-BAO_CAO = {"gtc": bc_gtc, "ca": bc_ca, "tra": bc_tra}    # thứ tự gửi
+BAO_CAO = {"gtc": bc_gtc, "ca": bc_ca, "nv": bc_nv, "tra": bc_tra}    # thứ tự gửi
 CHO_DEN_GIO = 20          # sau 20h giờ VN, báo cáo sau không chờ báo cáo trước chưa có số liệu nữa
 
 
