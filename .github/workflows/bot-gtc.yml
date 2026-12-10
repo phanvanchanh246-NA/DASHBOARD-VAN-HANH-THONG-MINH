@@ -1,7 +1,8 @@
-# BOT gửi ảnh %GTC từng bưu cục lên nhóm Telegram khi sheet GTC tổng có số liệu ngày mới.
-# Chạy 30 phút một lần từ 6h đến 22h giờ Việt Nam; mỗi ngày số liệu chỉ gửi một lần.
+# BOT gửi ảnh báo cáo (%GTC, trả hàng, năng suất theo ca + nhân viên %GTC thấp nhất) lên nhóm Telegram
+# khi sheet có số liệu ngày mới.
+# Chạy 30 phút một lần từ 6h đến 22h giờ Việt Nam; mỗi báo cáo mỗi ngày chỉ gửi một lần.
 # Cần 2 secret của repo: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID (Settings → Secrets and variables → Actions).
-name: BOT GTC Telegram
+name: BOT báo cáo Telegram
 
 on:
   schedule:
