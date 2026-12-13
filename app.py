@@ -6346,10 +6346,9 @@ def ca_canh_bao(d_all: pd.DataFrame, c_tong: str, c_gtc: str, ca_ds: list[str], 
 
 
 def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca_pick: str,
-                d_all: pd.DataFrame | None = None, ref=None, theo_nv: bool = False) -> None:
-    """`theo_nv`: đang chọn một bưu cục -> biểu đồ theo từng nhân viên thay vì theo ngày.
-    GTC theo ca (sheet Năng suất nhân viên theo ca): ô %GTC từng ca và cả hai ca, biểu đồ sản lượng gán, GTC
-    và %GTC từng ngày (theo ca đang chọn, Tất cả ca = tổng). %GTC = tổng GTC ÷ tổng đơn, không lấy trung bình các ngày."""
+                d_all: pd.DataFrame | None = None, ref=None) -> None:
+    """GTC theo ca (sheet Năng suất nhân viên theo ca): ô %GTC từng ca và cả hai ca kèm so sánh N-1 / W-1 / M-1, và
+    cảnh báo %GTC, GTC giảm. %GTC = tổng GTC ÷ tổng đơn, không lấy trung bình các ngày."""
     d = d.assign(_ca=d["Ca"].astype(str).str.strip(),
                  _t=pd.to_numeric(d[c_tong], errors="coerce").fillna(0),
                  _g=pd.to_numeric(d[c_gtc], errors="coerce").fillna(0))
@@ -6358,7 +6357,6 @@ def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca
         return
     section(f"GTC theo ca · {ky}")
     ca_ds = sorted(d["_ca"].unique())
-    mau_ca = {c: [CAT[0], CAT[3], CAT[5]][i % 3] for i, c in enumerate(ca_ds)}
     o = [(f"%GTC {c}", d[d["_ca"] == c], c) for c in ca_ds] + [("%GTC cả ngày (các ca)", d, None)]
     co_ss = d_all is not None and not d_all.empty and ref is not None
 
@@ -6397,40 +6395,6 @@ def gtc_theo_ca(d: pd.DataFrame, c_nv: str, c_tong: str, c_gtc: str, ky: str, ca
         # cảnh báo ca nào giảm (theo ca đang chọn; Tất cả ca = từng ca)
         ca_so = ca_pick if ca_pick in ca_ds else None
         st.markdown(ca_canh_bao(d_all, c_tong, c_gtc, [ca_so] if ca_so else ca_ds, ref), unsafe_allow_html=True)
-
-    # Sản lượng gán, sản lượng GTC (cột) và %GTC (đường) từng ngày: theo ca đang chọn, Tất cả ca = tổng các ca
-    x = d if ca_pick not in ca_ds else d[d["_ca"] == ca_pick]
-    ten_ca = "tổng các ca" if ca_pick not in ca_ds else ca_pick
-    mau_r = mau_ca.get(ca_pick, COL_MAIN)
-    if theo_nv:
-        # Một bưu cục: mỗi nhân viên một nhóm cột (gán, GTC) + điểm %GTC, xếp %GTC cao -> thấp.
-        x = x.assign(_ma=x[c_nv].map(staff_id))
-        ng = x.groupby("_ma").agg(t=("_t", "sum"), g=("_g", "sum"), ten=(c_nv, "last")).reset_index()
-        ng["r"] = ng["g"] / ng["t"] * 100
-        ng = ng.sort_values("r", ascending=False)
-        # Trục ghi tên (bỏ mã cho gọn); trùng tên thì thêm 4 số cuối mã để phân biệt.
-        ng["nhan"] = ng["ten"].astype(str).map(lambda v: staff_label(v).split(" · ", 1)[-1])
-        _trung = ng["nhan"].duplicated(keep=False)
-        ng.loc[_trung, "nhan"] = ng.loc[_trung, "nhan"] + " (" + ng.loc[_trung, "_ma"].astype(str).str[-4:] + ")"
-        fig = two_row_fig(ng["nhan"], [("Sản lượng gán", ng["t"], COL_VOL), ("Sản lượng GTC", ng["g"], COL_GTC)],
-                          [("%GTC", ng["r"], mau_r, "circle")],
-                          f"Sản lượng gán, GTC và %GTC theo nhân viên · {ten_ca} · {ky}", 80.0,
-                          target_name="Mục tiêu NV (Đạt)", x_date=False, height=560)
-        fig.update_xaxes(tickangle=-40, row=2, col=1)
-        fig.update_layout(margin=dict(b=150), legend=dict(orientation="h", y=-0.42))
-    else:
-        ng = x.groupby("Ngày").agg(t=("_t", "sum"), g=("_g", "sum")).reset_index()
-        ng["r"] = ng["g"] / ng["t"] * 100
-        fig = two_row_fig(ng["Ngày"], [("Sản lượng gán", ng["t"], COL_VOL), ("Sản lượng GTC", ng["g"], COL_GTC)],
-                          [("%GTC", ng["r"], mau_r, "circle")], f"Sản lượng gán, GTC và %GTC từng ngày · {ten_ca}",
-                          80.0, target_name="Mục tiêu NV (Đạt)")
-    plot_chart(fig, width="stretch")
-    st.caption("Nguồn: sheet Năng suất nhân viên theo ca. Sản lượng gán = Tổng đơn, sản lượng GTC = Tổng đơn GTC, "
-               "%GTC = GTC ÷ gán của "
-               + ("cả hai ca cộng lại" if ca_pick not in ca_ds else ca_pick)
-               + (" của từng nhân viên trong cả khoảng ngày, xếp %GTC cao → thấp; " if theo_nv
-                  else " (mọi nhân viên trong bộ lọc); ")
-               + "đường đứt là mức Đạt 80% của nhân viên (khác KPI vận hành của bưu cục).")
 
 
 if PAGE == "nang_suat":
@@ -6600,8 +6564,7 @@ if PAGE == "nang_suat":
             if co_ca and not CA_rng.empty:
                 _ca_all = filter_staff(CA_DF, c_nv_ca)
                 gtc_theo_ca(CA_rng, c_nv_ca, c_tong_ca, c_gtc_ca, fmt_ky(a_ns, b_ns), ca_pick, _ca_all,
-                            min(pd.Timestamp(b_ns), CA_rng["Ngày"].max()),
-                            theo_nv=bc_ns != "Tất cả" and nv_ns == "Tất cả")
+                            min(pd.Timestamp(b_ns), CA_rng["Ngày"].max()))
             elif co_ca:
                 note("Sheet Năng suất nhân viên theo ca chưa có số liệu trong khoảng ngày đã chọn.")
             # Bảng xếp hạng: Tất cả ca dùng sheet Năng suất nhân viên như trước; chọn một ca thì dùng sheet theo ca
